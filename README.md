@@ -307,7 +307,7 @@ The engine is Aculyre's dual-polarisation stiff-string waveguide and modal body,
 
 ## Build
 
-The build requires read access to the private `protocodus/dsp-shared-lib` submodule. CI uses the `DSP_SUBMODULES_READ_TOKEN` Actions secret with read-only Contents permission for this repository and the DSP library.
+Fetch the pinned DSP library before building with `git submodule update --init --recursive`.
 
 ```sh
 git submodule update --init --recursive
