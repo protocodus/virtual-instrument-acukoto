@@ -38,6 +38,24 @@ struct AcukotoEngineTestAccess
 };
 }
 
+namespace protocodus::dsp::reverbs
+{
+struct AcousticCaptureRoomTestAccess
+{
+    template<class Room, class Visit>
+    static void visitRings(Room& room, Visit visit)
+    {
+        // Each FDN/diffuser cursor wraps at its physical delay. The
+        // image-source ring also has three consecutive interpolation guards.
+        for (std::size_t i = 0; i < room.lines.size(); ++i)
+            visit(room.lines[i], room.lengths[i]);
+        visit(room.early, static_cast<int>(room.early.size()));
+        for (std::size_t i = 0; i < room.diffusers.size(); ++i)
+            visit(room.diffusers[i], room.diffuserLengths[i]);
+    }
+};
+}
+
 namespace
 {
 int failures = 0;
@@ -165,15 +183,9 @@ void fillUntouched(acukoto::AcukotoEngine& engine, float value)
         for (int behind = voice.longestRoundTrip + 1; behind <= acukoto::delayCapacity; ++behind)
             voice.squares[static_cast<std::size_t>((voice.squaresIndex - behind) & mask)] = value * value;
     }
-    auto& room = s.room;
-    for (std::size_t index = 0; index < room.lines.size(); ++index)
-        for (int behind = room.lengths[index] + 1; behind <= room.capacity; ++behind)
-            room.lines[index][static_cast<std::size_t>((room.positions[index] - behind) & (room.capacity - 1))] = value;
-    for (int behind = room.earlyReach + 1; behind <= room.earlyCapacity; ++behind)
-        room.early[static_cast<std::size_t>((room.earlyPosition - behind) & (room.earlyCapacity - 1))] = value;
-    for (std::size_t index = 0; index < room.diffusers.size(); ++index)
-        for (int behind = room.diffuserLengths[index] + 1; behind <= room.diffuserCapacity; ++behind)
-            room.diffusers[index][static_cast<std::size_t>((room.diffuserPosition - behind) & (room.diffuserCapacity - 1))] = value;
+    protocodus::dsp::reverbs::AcousticCaptureRoomTestAccess::visitRings(s.room, [value](auto& ring, int reach) {
+        std::fill(ring.begin() + reach, ring.end(), value);
+    });
 }
 
 // Right after a clear: every slot within the bounds is zero, and all of `pending`.
@@ -199,12 +211,10 @@ void clearedIsZero(acukoto::AcukotoEngine& engine, const char* after)
         check(nonZero(voice.squares, voice.squaresIndex, voice.longestRoundTrip) == 0 && voice.squaresSum == 0.0,
               after, index, voice.squaresIndex, voice.longestRoundTrip);
     }
-    const auto& room = s.room;
-    for (std::size_t index = 0; index < room.lines.size(); ++index)
-        check(nonZero(room.lines[index], room.positions[index], room.lengths[index]) == 0, after, index);
-    check(nonZero(room.early, room.earlyPosition, room.earlyReach) == 0, after);
-    for (std::size_t index = 0; index < room.diffusers.size(); ++index)
-        check(nonZero(room.diffusers[index], room.diffuserPosition, room.diffuserLengths[index]) == 0, after, index);
+    protocodus::dsp::reverbs::AcousticCaptureRoomTestAccess::visitRings(s.room, [&](const auto& ring, int reach) {
+        check(std::all_of(ring.begin(), ring.begin() + reach, [](float value) { return value == 0.0f; }),
+              after, reach);
+    });
 }
 
 struct Player

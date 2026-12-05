@@ -42,7 +42,7 @@ void Performer::prepare(double sampleRate, int oversampling)
     for (int index = 0; index < instrumentCount; ++index)
     {
         AcukotoEngine& engine = *engines_[static_cast<std::size_t>(index)];
-        engine.prepare(sampleRate * factor_);
+        engine.prepare(sampleRate * factor_, index > 0 ? engines_[0].get() : nullptr);
         if (engine.stringCount() == 0)
             engine.setInstrument(*presets[static_cast<std::size_t>(index)], index > 0 ? engines_[0].get() : nullptr);
         engine.setControls(controls_);

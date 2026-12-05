@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 
 # Acukoto: a physically modelled koto. The JUCE-free engine and performer,
 # the demo renderer and the analysis tools; there is no plug-in yet.
-project(Acukoto VERSION 0.25.23 LANGUAGES CXX)
+project(Acukoto VERSION 0.25.24 LANGUAGES CXX)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
@@ -33,6 +33,10 @@ find_package(Threads REQUIRED)
 set(ACUKOTO_DSP_SOURCES
     Source/DSP/AcukotoEngine.cpp
     Source/DSP/AcukotoPerformer.cpp)
+
+# Direct engine builds (including diagnostic and test targets) use the same pinned DSP headers.
+add_subdirectory(External/ProtocodusDSP)
+link_libraries(Protocodus::DSP)
 
 add_library(AcukotoDSP STATIC
     ${ACUKOTO_DSP_SOURCES}
