@@ -93,10 +93,13 @@ jobs:
         run: |
           cmake -S "." -B "build-win" -A x64 -DBUILD_TESTING=ON "-DCMAKE_EXE_LINKER_FLAGS=/STACK:33554432" -DACUKOTO_REQUIRE_PYTHON_TESTS=ON
 
-      - name: Build and run the unit tier
-        run: |
-          cmake --build "build-win" --config Release --parallel
-          ctest --test-dir "build-win" -C Release -L "^unit$" --no-tests=error --output-on-failure
+      # Several tests compile the full engine. Building them together exhausts
+      # the Windows runner's compiler heap before the test binaries can link.
+      - name: Build
+        run: cmake --build "build-win" --config Release --parallel 1
+
+      - name: Run the unit tier
+        run: ctest --test-dir "build-win" -C Release -L "^unit$" --no-tests=error --output-on-failure
 
   sanitizers:
     name: Unit and fuzz tiers under ASan + UBSan, Linux
