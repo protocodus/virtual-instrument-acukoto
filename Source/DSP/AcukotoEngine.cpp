@@ -1,4 +1,5 @@
 #include "AcukotoEngine.h"
+#include "ProtocodusDSP/Reverbs/HouseholderRoom.h"
 #include "CpuFeatures.h"
 #include "AcukotoStrikes.h"
 #include "PluckShape.h"
@@ -2646,168 +2647,6 @@ struct Random
     }
 };
 
-// A small room around the microphones: early reflections and an eight-line
-// feedback delay network (Householder feedback, one-pole loss per line set
-// for a 1.1 s low and 0.45 s high reverberation time). Authored, like any
-// room: it is the space the demos are heard in, not part of the instrument.
-// What enters the network is first smeared by four allpasses, Dattorro's
-// input diffusers (JAES 45(9) 1997, Fig. 1: 142, 107, 379 and 277 samples
-// at 29.761 kHz, gains 0.75 and 0.625). A real room's reflections are dense
-// within tens of milliseconds; fed a pluck directly, the network's tail
-// stayed a train of separate echoes, its normalized echo density (Abel and
-// Huang, AES 121, 2006; 1 for a dense tail) 0.10 at 50 ms and 0.35 at
-// 100 ms, reaching 1 only after 300 ms. Diffused, it is 0.7 at 50 ms and 1
-// from 70 ms, with the same decay and spectrum.
-struct Room
-{
-    static constexpr int lineCount = 8;
-    static constexpr int capacity = 16384;
-    // A power of two above the longest early tap, the right channel's 31.7 ms,
-    // at the Performer's highest engine rate, 192 kHz.
-    static constexpr int earlyCapacity = 8192;
-    static constexpr int diffuserCount = 4;
-    // A power of two above the longest diffuser, 12.7 ms, at 192 kHz.
-    static constexpr int diffuserCapacity = 4096;
-    std::array<int, lineCount> lengths {};
-    std::array<int, lineCount> positions {};
-    std::array<double, lineCount> gains {};
-    std::array<double, lineCount> poles {};
-    std::array<double, lineCount> oneMinusPoles {};
-    std::array<double, lineCount> filterStates {};
-    int earlyPosition { 0 };
-    // The longest of the early taps and the predelay.
-    int earlyReach { 0 };
-    int predelay { 0 };
-    int diffuserPosition { 0 };
-    std::array<int, 6> earlyTapsLeft {}, earlyTapsRight {};
-    std::array<double, 6> earlyGainsLeft {}, earlyGainsRight {};
-    std::array<int, diffuserCount> diffuserLengths {};
-    std::array<float, earlyCapacity> early {};
-    std::array<std::array<float, diffuserCapacity>, diffuserCount> diffusers {};
-    std::array<std::array<float, capacity>, lineCount> lines {};
-
-    void prepare(double sampleRate) noexcept
-    {
-        constexpr double diffuserMs[diffuserCount] { 4.771, 3.595, 12.735, 9.307 };
-        for (int index = 0; index < diffuserCount; ++index)
-            diffuserLengths[static_cast<std::size_t>(index)]
-                = static_cast<int>(std::lround(diffuserMs[index] * 1.0e-3 * sampleRate));
-        constexpr double milliseconds[lineCount] { 23.1, 29.7, 34.3, 39.9, 44.3, 51.7, 57.1, 63.7 };
-        constexpr double lowT60 = 1.1;
-        constexpr double highT60 = 0.45;
-        constexpr double highHz = 4000.0;
-        for (int index = 0; index < lineCount; ++index)
-        {
-            lengths[static_cast<std::size_t>(index)] = std::min(capacity - 1,
-                static_cast<int>(std::lround(milliseconds[index] * 1.0e-3 * sampleRate)));
-            const double length = lengths[static_cast<std::size_t>(index)];
-            const double low = std::pow(10.0, -3.0 * length / (sampleRate * lowT60));
-            const double high = std::pow(10.0, -3.0 * length / (sampleRate * highT60));
-            const double ratio = high / low;
-            const double omega = 2.0 * pi * highHz / sampleRate;
-            double lower = 0.0, upper = 0.999;
-            for (int iteration = 0; iteration < 60; ++iteration)
-            {
-                const double pole = 0.5 * (lower + upper);
-                const double magnitude = (1.0 - pole)
-                    / std::sqrt(1.0 - 2.0 * pole * std::cos(omega) + pole * pole);
-                if (magnitude > ratio)
-                    lower = pole;
-                else
-                    upper = pole;
-            }
-            const auto i = static_cast<std::size_t>(index);
-            gains[i] = low;
-            poles[i] = 0.5 * (lower + upper);
-            oneMinusPoles[i] = 1.0 - poles[i];
-        }
-        constexpr double earlyMs[6] { 7.3, 11.9, 14.6, 19.2, 23.8, 27.1 };
-        constexpr double earlyGain[6] { 0.42, -0.33, 0.29, -0.24, 0.2, -0.16 };
-        for (int index = 0; index < 6; ++index)
-        {
-            earlyTapsLeft[static_cast<std::size_t>(index)] = static_cast<int>(earlyMs[index] * 1.0e-3 * sampleRate);
-            earlyTapsRight[static_cast<std::size_t>(index)] = static_cast<int>((earlyMs[index] * 1.13 + 1.1) * 1.0e-3 * sampleRate);
-            earlyGainsLeft[static_cast<std::size_t>(index)] = earlyGain[index];
-            earlyGainsRight[static_cast<std::size_t>(index)] = -earlyGain[5 - index];
-        }
-        predelay = static_cast<int>(9.0e-3 * sampleRate);
-        earlyReach = predelay;
-        for (std::size_t tap = 0; tap < 6; ++tap)
-            earlyReach = std::max({ earlyReach, earlyTapsLeft[tap], earlyTapsRight[tap] });
-        reset();
-    }
-    // Every ring here is read only at the fixed distances prepare() sets
-    // behind its cursor: a line and a diffuser at its length, `early` at its
-    // taps and the predelay. So only that much behind each cursor is zeroed;
-    // an older slot is written again before a read comes to it.
-    void reset() noexcept
-    {
-        positions.fill(0);
-        for (std::size_t index = 0; index < lineCount; ++index)
-            clearRing(lines[index], -lengths[index], lengths[index]);
-        filterStates.fill(0.0);
-        earlyPosition = 0;
-        clearRing(early, -earlyReach, earlyReach);
-        diffuserPosition = 0;
-        for (std::size_t index = 0; index < diffuserCount; ++index)
-            clearRing(diffusers[index], -diffuserLengths[index], diffuserLengths[index]);
-    }
-    void process(double input, double& left, double& right) noexcept
-    {
-        early[static_cast<std::size_t>(earlyPosition)] = static_cast<float>(input);
-        const auto earlyAt = [&] (int delay)
-        {
-            return static_cast<double>(early[static_cast<std::size_t>(
-                (earlyPosition - delay) & (earlyCapacity - 1))]);
-        };
-        double earlyLeft = 0.0, earlyRight = 0.0;
-        for (std::size_t tap = 0; tap < 6; ++tap)
-        {
-            earlyLeft += earlyGainsLeft[tap] * earlyAt(earlyTapsLeft[tap]);
-            earlyRight += earlyGainsRight[tap] * earlyAt(earlyTapsRight[tap]);
-        }
-        double delayed = earlyAt(predelay);
-        earlyPosition = (earlyPosition + 1) & (earlyCapacity - 1);
-        constexpr double diffuserGains[diffuserCount] { 0.75, 0.75, 0.625, 0.625 };
-        for (std::size_t index = 0; index < diffuserCount; ++index)
-        {
-            auto& line = diffusers[index];
-            const double past = line[static_cast<std::size_t>(
-                (diffuserPosition - diffuserLengths[index]) & (diffuserCapacity - 1))];
-            const double fed = delayed + diffuserGains[index] * past;
-            line[static_cast<std::size_t>(diffuserPosition)] = static_cast<float>(fed);
-            delayed = past - diffuserGains[index] * fed;
-        }
-        diffuserPosition = (diffuserPosition + 1) & (diffuserCapacity - 1);
-
-        const int pos = positions[0];
-        std::array<double, lineCount> outputs;
-        double sum = 0.0;
-        for (std::size_t index = 0; index < lineCount; ++index)
-        {
-            const int readPosition = pos - lengths[index];
-            const double value = lines[index][static_cast<std::size_t>(
-                readPosition & (capacity - 1))];
-            filterStates[index] = oneMinusPoles[index] * value + poles[index] * filterStates[index];
-            outputs[index] = gains[index] * filterStates[index];
-            sum += outputs[index];
-        }
-        const double householder = 2.0 / lineCount * sum;
-        double lateLeft = 0.0, lateRight = 0.0;
-        for (std::size_t index = 0; index < lineCount; ++index)
-        {
-            const double feedback = outputs[index] - householder;
-            lines[index][static_cast<std::size_t>(pos)]
-                = static_cast<float>(feedback + 0.35 * delayed);
-            lateLeft += (index & 1u) ? -outputs[index] : outputs[index];
-            lateRight += (index & 2u) ? -outputs[index] : outputs[index];
-        }
-        positions.fill((pos + 1) & (capacity - 1));
-        left = earlyLeft + 0.5 * lateLeft;
-        right = earlyRight + 0.5 * lateRight;
-    }
-};
-
 // The walls' mode damping: paulownia's own Q across the grain, 60, the lower
 // of the two Coaldrake measured (JASA 148 (2020) 3153, Table I; 140 along
 // it), at every frequency: the wood's loss alone, as no koto measurement
@@ -4837,7 +4676,7 @@ struct AcukotoEngine::State
     std::array<BarVector, strikeKeys.size()> strikeMobility {};
 
     ModeBank bank {};
-    Room room {};
+    protocodus::dsp::reverbs::HouseholderRoom room {};
     std::array<StringVoice, maxStrings> strings {};
 
     // The left hand's own draws, so a press leaves the plucks' unchanged.
@@ -4879,7 +4718,7 @@ void AcukotoEngine::prepare(double sampleRate)
 {
     sampleRate_ = fastFinite(sampleRate) && sampleRate >= 22050.0 && sampleRate <= 192000.0
         ? sampleRate : 48000.0;
-    state_->room.prepare(sampleRate_);
+    state_->room.Prepare(sampleRate_);
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
     state_->renderModes=instrumentCpu::hasAvx2Fma()?runModesFma:instrumentCpu::hasAvx2()?runModesAvx:runModes;
     state_->applyTransposed=instrumentCpu::hasAvx2Fma()?transposeApplyFma
@@ -5364,7 +5203,7 @@ void AcukotoEngine::reset() noexcept
     s.previousLeft = s.previousRight = 0.0;
     s.pressureLeft = s.pressureRight = 0.0;
     s.phaseState = {};
-    s.room.reset();
+    s.room.Reset();
     s.sustain = false;
     s.idle = true;
     s.quietSamples = 0;
@@ -6723,7 +6562,7 @@ ACUKOTO_NOINLINE void AcukotoEngine::sleep() noexcept
     s.previousLeft = s.previousRight = 0.0;
     s.pressureLeft = s.pressureRight = 0.0;
     s.phaseState = {};
-    s.room.reset();
+    s.room.Reset();
     s.idle = true;
 }
 
@@ -7080,7 +6919,7 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
             s.output[i] += (s.outputTarget[i] - s.output[i]) * s.outputSmoothing;
         // The room runs even unsent, so turning it up meets a live tail.
         double wetLeft = 0.0, wetRight = 0.0;
-        s.room.process(0.5 * (pressureLeft + pressureRight), wetLeft, wetRight);
+        s.room.Process(0.5 * (pressureLeft + pressureRight), wetLeft, wetRight);
         const double level = s.outputGain * std::max(std::max(fastAbs(pressureLeft), fastAbs(pressureRight)),
                                                      std::max(fastAbs(wetLeft), fastAbs(wetRight)));
         s.quietSamples = level > idleLevel ? 0 : s.quietSamples + 1;

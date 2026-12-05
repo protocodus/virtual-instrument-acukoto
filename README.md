@@ -306,6 +306,7 @@ The engine is Aculyre's dual-polarisation stiff-string waveguide and modal body,
 ## Build
 
 ```sh
+git submodule update --init --recursive
 cmake -S . -B build-dsp -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DACUKOTO_REQUIRE_PYTHON_TESTS=ON
 cmake --build build-dsp --parallel 2
 ctest --test-dir build-dsp -L '^(unit|audio|perf)$' --output-on-failure

@@ -34,6 +34,10 @@ set(ACUKOTO_DSP_SOURCES
     Source/DSP/AcukotoEngine.cpp
     Source/DSP/AcukotoPerformer.cpp)
 
+# Direct engine builds (including diagnostic and test targets) use the same pinned DSP headers.
+add_subdirectory(External/ProtocodusDSP)
+link_libraries(Protocodus::DSP)
+
 add_library(AcukotoDSP STATIC
     ${ACUKOTO_DSP_SOURCES}
     Source/DSP/AcukotoEngine.h
