@@ -1,5 +1,5 @@
 #include "AcukotoEngine.h"
-#include "ProtocodusDSP/Reverbs/HouseholderRoom.h"
+#include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
 #include "CpuFeatures.h"
 #include "AcukotoStrikes.h"
 #include "PluckShape.h"
@@ -4676,7 +4676,7 @@ struct AcukotoEngine::State
     std::array<BarVector, strikeKeys.size()> strikeMobility {};
 
     ModeBank bank {};
-    protocodus::dsp::reverbs::HouseholderRoom room {};
+    protocodus::dsp::reverbs::LongCaptureRoom room {};
     std::array<StringVoice, maxStrings> strings {};
 
     // The left hand's own draws, so a press leaves the plucks' unchanged.
@@ -4716,9 +4716,14 @@ AcukotoEngine::~AcukotoEngine() = default;
 
 void AcukotoEngine::prepare(double sampleRate)
 {
+    prepare(sampleRate, nullptr);
+}
+
+void AcukotoEngine::prepare(double sampleRate, const AcukotoEngine* prepared)
+{
     sampleRate_ = fastFinite(sampleRate) && sampleRate >= 22050.0 && sampleRate <= 192000.0
         ? sampleRate : 48000.0;
-    state_->room.Prepare(sampleRate_);
+    state_->room.Prepare(sampleRate_, prepared ? &prepared->state_->room : nullptr);
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
     state_->renderModes=instrumentCpu::hasAvx2Fma()?runModesFma:instrumentCpu::hasAvx2()?runModesAvx:runModes;
     state_->applyTransposed=instrumentCpu::hasAvx2Fma()?transposeApplyFma

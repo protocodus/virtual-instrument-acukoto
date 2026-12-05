@@ -205,6 +205,8 @@ public:
     // its body and rate are this instrument's, its wall modes are taken
     // over instead of designed again, two fifths of a setup, bit for bit.
     void prepare(double sampleRate);
+    // Reuse a sibling preset's room calibration at the same engine rate.
+    void prepare(double sampleRate, const AcukotoEngine* prepared);
     void setInstrument(const InstrumentSpec& instrument, const AcukotoEngine* bodyFrom = nullptr);
     void reset() noexcept;
 
