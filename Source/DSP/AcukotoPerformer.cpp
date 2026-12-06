@@ -37,7 +37,7 @@ void Performer::prepare(double sampleRate, int oversampling)
     while (factor_ * 2 <= std::min(oversampling, maxOversampling) && sampleRate * factor_ * 2 <= maxEngineRate)
         factor_ *= 2;
     decimator_.design(factor_);
-    stage_.Prepare(sampleRate, protocodus::kVuGuard);
+    stage_.Prepare(sampleRate, protocodus::kVuGuard, protocodus::kTruePeakLimiter);
     stageSilence_ = stage_.DelaySamples() + 1;
     for (int index = 0; index < instrumentCount; ++index)
     {

@@ -1,4 +1,5 @@
 #include "AcukotoEngine.h"
+#include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
 #include "CpuFeatures.h"
 #include "AcukotoStrikes.h"
@@ -962,13 +963,13 @@ typedef float Float4 __attribute__((vector_size(16), aligned(4), may_alias));
 typedef double Double2 __attribute__((vector_size(16), aligned(8), may_alias));
 static_assert(alignof(Float4) == 4 && alignof(Double2) == 8, "unaligned 128-bit SIMD vectors");
 
-ACUKOTO_FORCE_INLINE double fastAbs(double x) noexcept { return __builtin_fabs(x); }
-ACUKOTO_FORCE_INLINE double fastSqrt(double x) noexcept { return __builtin_sqrt(x); }
-ACUKOTO_FORCE_INLINE bool fastFinite(double x) noexcept { return __builtin_isfinite(x); }
+ACUKOTO_FORCE_INLINE double fastAbs(double x) noexcept { return protocodus::dsp::math::Abs(x); }
+ACUKOTO_FORCE_INLINE double fastSqrt(double x) noexcept { return protocodus::dsp::math::Sqrt(x); }
+ACUKOTO_FORCE_INLINE bool fastFinite(double x) noexcept { return protocodus::dsp::math::IsFinite(x); }
 #else
-inline double fastAbs(double x) noexcept { return std::abs(x); }
-inline double fastSqrt(double x) noexcept { return std::sqrt(x); }
-inline bool fastFinite(double x) noexcept { return std::isfinite(x); }
+inline double fastAbs(double x) noexcept { return protocodus::dsp::math::Abs(x); }
+inline double fastSqrt(double x) noexcept { return protocodus::dsp::math::Sqrt(x); }
+inline bool fastFinite(double x) noexcept { return protocodus::dsp::math::IsFinite(x); }
 #endif
 
 // The floor, ceiling and nearest integer (halves away from zero, as std::lround)
