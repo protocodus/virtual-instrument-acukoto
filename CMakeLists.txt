@@ -55,7 +55,8 @@ else()
 endif()
 
 # A Reason Rack Extension compiles this engine and performer itself, as C++17
-# (the Jukebox toolchain forces -std=c++17) with -Wall -Wextra -Werror. Build
+# (the Jukebox toolchain forces -std=c++17) with -Wall -Wextra -Werror,
+# -fno-builtin, -fno-exceptions, -fno-rtti, and 8-byte alignment parity. Build
 # them that way here too, so a C++20-only construct or a new warning fails in
 # this repository rather than only in the Rack Extension's.
 if(NOT MSVC)
@@ -63,7 +64,10 @@ if(NOT MSVC)
     target_include_directories(AcukotoDSPCxx17 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source")
     set_target_properties(AcukotoDSPCxx17 PROPERTIES
         CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-    target_compile_options(AcukotoDSPCxx17 PRIVATE -Wall -Wextra -Werror -fno-exceptions)
+    target_compile_options(AcukotoDSPCxx17 PRIVATE -Wall -Wextra -Werror -fno-builtin -fno-exceptions -fno-rtti)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(AcukotoDSPCxx17 PRIVATE -fnew-alignment=8 -fno-aligned-allocation -Wover-aligned)
+    endif()
 endif()
 
 if(ACUKOTO_BUILD_TOOLS)
