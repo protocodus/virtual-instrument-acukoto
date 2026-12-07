@@ -18,9 +18,10 @@
 #include "AcukotoEngine.h"
 #include "AcukotoPresets.h"
 #include "OutputStage.h"
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/Simd.h"
 
 #include <array>
-#include <cmath>
 #include <memory>
 
 namespace acukoto
@@ -46,12 +47,8 @@ public:
     // engines agree.
     [[nodiscard]] static double usableRate(double sampleRate) noexcept
     {
-#if defined(__clang__) || defined(__GNUC__)
-        const bool finite = __builtin_isfinite(sampleRate);
-#else
-        const bool finite = std::isfinite(sampleRate);
-#endif
-        return finite && sampleRate >= 22050.0 && sampleRate <= maxEngineRate ? sampleRate : 48000.0;
+        return protocodus::dsp::math::IsFinite(sampleRate)
+            && sampleRate >= 22050.0 && sampleRate <= maxEngineRate ? sampleRate : 48000.0;
     }
     void reset() noexcept;
 
@@ -76,7 +73,10 @@ public:
 
 private:
     // A linear-phase Kaiser-windowed sinc, as Ceres decimates: 62 taps per
-    // factor, so its delay is 31 host samples at 2x and 4x alike.
+    // factor, so its delay is 31 host samples at 2x and 4x alike. Kept local
+    // rather than ProtocodusDSP's IntegerFactorDecimator (even tap count
+    // factor * tapsPerPhase yields 30.75/30.875 delay instead of exact 31),
+    // while using ProtocodusDSP Math/FastMath/Simd without <cmath>.
     static constexpr int decimatorDelay = 31;
     struct Decimator
     {

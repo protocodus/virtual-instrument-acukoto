@@ -1,7 +1,10 @@
 #include "AcukotoEngine.h"
+#include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/Complex.h"
+#include "ProtocodusDSP/Math/CpuFeatures.h"
+#include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
-#include "CpuFeatures.h"
 #include "AcukotoStrikes.h"
 #include "PluckShape.h"
 #if defined(ACUKOTO_RADIATION_DIAGNOSTICS)
@@ -9,20 +12,18 @@
 #endif
 
 #include <algorithm>
-#include <cmath>
-#include <complex>
-#include <cstring>
 #include <limits>
 #include <type_traits>
 #include <utility>
 
 namespace acukoto
 {
+namespace dspMath = protocodus::dsp::math;
 namespace
 {
 
-constexpr double pi = 3.14159265358979323846;
-using Complex = std::complex<double>;
+constexpr double pi = dspMath::kPi;
+using Complex = dspMath::Complex;
 
 // Air at 20 C.
 constexpr double airDensity = 1.204;      // kg/m^3
@@ -91,7 +92,7 @@ constexpr double repeatMemory = 10.0;
 // 31 ms at 0.3, 3.3 ms at 1.
 double strokeSpeed(double velocity) noexcept
 {
-    return 0.2 * std::pow(25.0, std::clamp(velocity, 0.0, 1.0));
+    return 0.2 * dspMath::Pow(25.0, std::clamp(velocity, 0.0, 1.0));
 }
 // The thumb's tsume rests on the string it lands on until it moves to its
 // next stroke, at most this long (estimated).
@@ -260,132 +261,32 @@ constexpr int dispersionPairs = 4;
 // section also carries the measured air damping's rise over the
 // fundamental's (airRoot, see setInstrument).
 
-double stretchedPartial(double partial, double inharmonicity) noexcept
+using LossSectionDesign = protocodus::dsp::filters::LossSectionDesign;
+
+inline double stretchedPartial(double partial, double inharmonicity) noexcept
 {
-    return partial * std::sqrt((1.0 + inharmonicity * partial * partial)
-                               / (1.0 + inharmonicity));
+    return protocodus::dsp::filters::StretchedPartial(partial, inharmonicity);
 }
 
-double bendingLossRate(double partial, double inharmonicity, double factor,
-                       double fundamental) noexcept
+inline double bendingLossRate(double partial, double inharmonicity, double factor,
+                              double fundamental) noexcept
 {
-    const double bending = inharmonicity * partial * partial;
-    return pi * fundamental * stretchedPartial(partial, inharmonicity)
-         * factor * bending / (1.0 + bending);
+    return protocodus::dsp::filters::BendingLossRate(partial, inharmonicity, factor, fundamental);
 }
 
-std::complex<double> insideRoot(std::complex<double> u) noexcept
+Complex insideRoot(Complex u) noexcept
 {
-    const std::complex<double> sum = 2.0 - u;
-    const std::complex<double> root = std::sqrt(sum * sum - 4.0);
-    const std::complex<double> first = 0.5 * (sum + root);
-    const std::complex<double> second = 0.5 * (sum - root);
-    return std::abs(first) < std::abs(second) ? first : second;
+    const Complex sum = 2.0 - u;
+    const Complex root = dspMath::Sqrt(sum * sum - 4.0);
+    const Complex first = 0.5 * (sum + root);
+    const Complex second = 0.5 * (sum - root);
+    return dspMath::Abs(first) < dspMath::Abs(second) ? first : second;
 }
 
-// H(z) = (gain + n1 z^-1 + n2 z^-2) / (1 + a1 z^-1 + a2 z^-2), unit gain at DC.
-struct LossSectionDesign
+inline LossSectionDesign bendingLossSection(double factor, double inharmonicity,
+                                            double fundamental, double sampleRate) noexcept
 {
-    double gain { 1.0 };
-    double a1 { 0.0 };
-    double a2 { 0.0 };
-    double n1 { 0.0 };
-    double n2 { 0.0 };
-};
-
-LossSectionDesign bendingLossSection(double factor, double inharmonicity,
-                                     double fundamental, double sampleRate) noexcept
-{
-    LossSectionDesign section;
-    if (!(factor > 0.0) || !(inharmonicity > 0.0) || !(fundamental > 0.0)
-        || !(sampleRate > 0.0))
-        return section;
-    constexpr double collocationLimit = 0.3;
-    double below = 1.0;
-    double above = collocationLimit * sampleRate / fundamental;
-    if (!(above > 1.0))
-        return section;
-    for (int iteration = 0; iteration < 48; ++iteration)
-    {
-        const double middle = 0.5 * (below + above);
-        if (stretchedPartial(middle, inharmonicity) * fundamental
-            < collocationLimit * sampleRate)
-            below = middle;
-        else
-            above = middle;
-    }
-    const double highest = below;
-    const auto partialAt = [&] (double rate)
-    {
-        double lower = 1.0;
-        double upper = highest;
-        if (bendingLossRate(upper, inharmonicity, factor, fundamental) <= rate)
-            return upper;
-        for (int iteration = 0; iteration < 48; ++iteration)
-        {
-            const double middle = 0.5 * (lower + upper);
-            if (bendingLossRate(middle, inharmonicity, factor, fundamental) < rate)
-                lower = middle;
-            else
-                upper = middle;
-        }
-        return 0.5 * (lower + upper);
-    };
-    constexpr double decibelsPerNeper = 8.685889638065035;
-    const double upperPartial = partialAt(160.0 / decibelsPerNeper);
-    const double lowerPartial = std::min(partialAt(20.0 / decibelsPerNeper),
-                                         0.5 * upperPartial);
-    if (!(lowerPartial >= 1.0) || !(upperPartial > lowerPartial))
-        return section;
-    double target[2] {};
-    double s[2] {};
-    const double partials[2] { lowerPartial, upperPartial };
-    for (int index = 0; index < 2; ++index)
-    {
-        const double loss = bendingLossRate(partials[index], inharmonicity,
-                                            factor, fundamental) / fundamental;
-        target[index] = std::expm1(2.0 * loss);
-        const double halfOmega = pi * fundamental
-            * stretchedPartial(partials[index], inharmonicity) / sampleRate;
-        s[index] = std::sin(halfOmega) * std::sin(halfOmega);
-    }
-    const double determinant = 64.0 * s[0] * s[1] * (s[1] - s[0]);
-    if (!(std::abs(determinant) > 1.0e-300))
-        return section;
-    double p = 16.0 * (target[0] * s[1] * s[1] - target[1] * s[0] * s[0]) / determinant;
-    double q = 4.0 * (s[0] * target[1] - s[1] * target[0]) / determinant;
-    if (q < 0.0)
-    {
-        q = 0.0;
-        p = target[1] / (4.0 * s[1]);
-    }
-    else if (p < 0.0)
-    {
-        p = 0.0;
-        q = target[1] / (16.0 * s[1] * s[1]);
-    }
-    if (!(p > 0.0 || q > 0.0) || !std::isfinite(p) || !std::isfinite(q))
-        return section;
-    if (q > 0.0)
-    {
-        const std::complex<double> discriminant
-            = std::sqrt(std::complex<double>(p * p - 4.0 * q, 0.0));
-        const std::complex<double> first = insideRoot((-p + discriminant) / (2.0 * q));
-        const std::complex<double> second = insideRoot((-p - discriminant) / (2.0 * q));
-        section.a1 = -(first + second).real();
-        section.a2 = (first * second).real();
-    }
-    else
-    {
-        section.a1 = -insideRoot(std::complex<double>(-1.0 / p, 0.0)).real();
-        section.a2 = 0.0;
-    }
-    section.gain = 1.0 + section.a1 + section.a2;
-    if (!std::isfinite(section.gain) || !(section.gain > 0.0)
-        || !(std::abs(section.a2) < 1.0)
-        || !(std::abs(section.a1) < 1.0 + section.a2))
-        return {};
-    return section;
+    return protocodus::dsp::filters::DesignBendingLoss(factor, inharmonicity, fundamental, sampleRate);
 }
 
 LossSectionDesign constantLossSection(double delta, double airRoot, double viscous, double inharmonicity,
@@ -413,7 +314,7 @@ LossSectionDesign constantLossSection(double delta, double airRoot, double visco
     const auto rateAt = [&] (double partial)
     {
         const double frequency = fundamental * stretchedPartial(partial, inharmonicity);
-        return pi * frequency * delta + airRoot * (std::sqrt(frequency) - std::sqrt(fundamental))
+        return pi * frequency * delta + airRoot * (dspMath::Sqrt(frequency) - dspMath::Sqrt(fundamental))
              + viscous * 4.0 * pi * pi * (frequency * frequency - fundamental * fundamental);
     };
     const auto partialAt = [&] (double rate)
@@ -453,15 +354,16 @@ LossSectionDesign constantLossSection(double delta, double airRoot, double visco
     {
         const bool inBand = index < bandCount;
         const double partial = inBand
-            ? lowest * std::pow(highest / lowest,
-                                static_cast<double>(index) / (bandCount - 1))
-            : highest * std::pow(top / highest,
-                                 static_cast<double>(index - bandCount + 1) / tailCount);
+            ? lowest * dspMath::Pow(highest / lowest,
+                                    static_cast<double>(index) / (bandCount - 1))
+            : highest * dspMath::Pow(top / highest,
+                                     static_cast<double>(index - bandCount + 1) / tailCount);
         const double half = pi * fundamental
             * stretchedPartial(partial, inharmonicity) / sampleRate;
-        u[index] = 4.0 * std::sin(half) * std::sin(half);
+        const double sinHalf = dspMath::Sin(half);
+        u[index] = 4.0 * sinHalf * sinHalf;
         loss[index] = rateAt(partial) / fundamental;
-        target[index] = std::expm1(2.0 * loss[index]);
+        target[index] = dspMath::Expm1(2.0 * loss[index]);
         weight[index] = (inBand ? 1.0 : 0.1) / target[index];
     }
     const double first = u[0];
@@ -475,8 +377,8 @@ LossSectionDesign constantLossSection(double delta, double airRoot, double visco
     for (const double lowerCorner : lowerCorners)
         for (const double upperCorner : upperCorners)
         {
-            const double u1 = first * std::pow(last / first, lowerCorner);
-            const double u2 = first * std::pow(last / first, upperCorner);
+            const double u1 = first * dspMath::Pow(last / first, lowerCorner);
+            const double u2 = first * dspMath::Pow(last / first, upperCorner);
             double s11 = 0.0, s12 = 0.0, s22 = 0.0, r1 = 0.0, r2 = 0.0;
             for (int index = 0; index < count; ++index)
             {
@@ -502,15 +404,15 @@ LossSectionDesign constantLossSection(double delta, double airRoot, double visco
                 a = s11 > 0.0 ? r1 / s11 : 0.0;
                 b = 0.0;
             }
-            if (!(a > 0.0) || !std::isfinite(a) || !std::isfinite(b))
+            if (!(a > 0.0) || !dspMath::IsFinite(a) || !dspMath::IsFinite(b))
                 continue;
             double error = 0.0;
             for (int index = 0; index < bandCount; ++index)
             {
                 const double denominator = (1.0 + u[index] / u1) * (1.0 + u[index] / u2);
-                const double fitted = 0.5 * std::log1p(
+                const double fitted = 0.5 * dspMath::Log1p(
                     (a * u[index] + b * u[index] * u[index]) / denominator);
-                error = std::max(error, std::abs(fitted / loss[index] - 1.0));
+                error = std::max(error, dspMath::Abs(fitted / loss[index] - 1.0));
             }
             if (error < bestError)
             {
@@ -523,8 +425,8 @@ LossSectionDesign constantLossSection(double delta, double airRoot, double visco
         }
     if (!(bestError < std::numeric_limits<double>::infinity()))
         return section;
-    const double zero1 = insideRoot(std::complex<double>(-bestU1, 0.0)).real();
-    const double zero2 = insideRoot(std::complex<double>(-bestU2, 0.0)).real();
+    const double zero1 = insideRoot(Complex(-bestU1, 0.0)).Real();
+    const double zero2 = insideRoot(Complex(-bestU2, 0.0)).Real();
     const double b1 = -(zero1 + zero2);
     const double b2 = zero1 * zero2;
     const double p = 1.0 / bestU1 + 1.0 / bestU2 + bestA;
@@ -532,21 +434,20 @@ LossSectionDesign constantLossSection(double delta, double airRoot, double visco
     double a1 = 0.0, a2 = 0.0;
     if (q != 0.0)
     {
-        const std::complex<double> discriminant
-            = std::sqrt(std::complex<double>(p * p - 4.0 * q, 0.0));
-        const std::complex<double> pole1 = insideRoot((-p + discriminant) / (2.0 * q));
-        const std::complex<double> pole2 = insideRoot((-p - discriminant) / (2.0 * q));
-        a1 = -(pole1 + pole2).real();
-        a2 = (pole1 * pole2).real();
+        const Complex discriminant = dspMath::Sqrt(Complex(p * p - 4.0 * q, 0.0));
+        const Complex pole1 = insideRoot((-p + discriminant) / (2.0 * q));
+        const Complex pole2 = insideRoot((-p - discriminant) / (2.0 * q));
+        a1 = -(pole1 + pole2).Real();
+        a2 = (pole1 * pole2).Real();
     }
     else
     {
-        a1 = -insideRoot(std::complex<double>(-1.0 / p, 0.0)).real();
+        a1 = -insideRoot(Complex(-1.0 / p, 0.0)).Real();
     }
     const double gain = (1.0 + a1 + a2) / (1.0 + b1 + b2);
-    if (!std::isfinite(a1) || !std::isfinite(a2) || !std::isfinite(gain)
-        || !(gain > 0.0) || !(std::abs(a2) < 1.0) || !(std::abs(a1) < 1.0 + a2)
-        || !(std::abs(b2) < 1.0) || !(std::abs(b1) < 1.0 + b2))
+    if (!dspMath::IsFinite(a1) || !dspMath::IsFinite(a2) || !dspMath::IsFinite(gain)
+        || !(gain > 0.0) || !(dspMath::Abs(a2) < 1.0) || !(dspMath::Abs(a1) < 1.0 + a2)
+        || !(dspMath::Abs(b2) < 1.0) || !(dspMath::Abs(b1) < 1.0 + b2))
         return section;
     section.gain = gain;
     section.a1 = a1;
@@ -569,9 +470,9 @@ void thiranCoefficients(double samples, double& a1, double& a2) noexcept
 // A's roots lie inside the circle, so arg A never wraps.
 double allpassLag(int order, double c1, double c2, double omega) noexcept
 {
-    const Complex a = 1.0 + c1 * std::exp(Complex(0.0, -omega))
-                    + c2 * std::exp(Complex(0.0, -2.0 * omega));
-    return order * omega + 2.0 * std::arg(a);
+    const Complex a = 1.0 + c1 * dspMath::ExpI(-omega)
+                    + c2 * dspMath::ExpI(-2.0 * omega);
+    return order * omega + 2.0 * dspMath::Arg(a);
 }
 
 // Dispersion as `stages` identical first-order allpass sections (Rauhala and
@@ -600,12 +501,14 @@ struct DispersionDesign
 // A first-order section's phase lag and group delay, (a + z^-1)/(1 + a z^-1).
 double firstOrderLag(double a, double omega) noexcept
 {
-    return omega - 2.0 * std::atan2(a * std::sin(omega), 1.0 + a * std::cos(omega));
+    double s = 0.0, c = 0.0;
+    dspMath::SinCos(omega, s, c);
+    return omega - 2.0 * dspMath::Atan2(a * s, 1.0 + a * c);
 }
 
 double firstOrderGroupDelay(double a, double omega) noexcept
 {
-    return (1.0 - a * a) / (1.0 + 2.0 * a * std::cos(omega) + a * a);
+    return (1.0 - a * a) / (1.0 + 2.0 * a * dspMath::Cos(omega) + a * a);
 }
 
 // The fit's parameters: the first-order coefficient, then each second-order
@@ -624,10 +527,10 @@ bool dispersionErrors(const DispersionFit& fit, int stages, int pairs, double om
         double total = stages * firstOrderLag(fit[0], omega);
         for (int k = 0; k < pairs; ++k)
         {
-            const Complex pole = std::polar(fit[static_cast<std::size_t>(1 + 2 * k)],
-                                            fit[static_cast<std::size_t>(2 + 2 * k)]);
-            const Complex z1 = std::exp(Complex(0.0, -omega));
-            total += 2.0 * omega + 2.0 * (std::arg(1.0 - pole * z1) + std::arg(1.0 - std::conj(pole) * z1));
+            const Complex pole = dspMath::Polar(fit[static_cast<std::size_t>(1 + 2 * k)],
+                                                fit[static_cast<std::size_t>(2 + 2 * k)]);
+            const Complex z1 = dspMath::ExpI(-omega);
+            total += 2.0 * omega + 2.0 * (dspMath::Arg(1.0 - pole * z1) + dspMath::Arg(1.0 - dspMath::Conj(pole) * z1));
         }
         return total;
     };
@@ -638,8 +541,8 @@ bool dispersionErrors(const DispersionFit& fit, int stages, int pairs, double om
         {
             const double r = fit[static_cast<std::size_t>(1 + 2 * k)];
             const double theta = fit[static_cast<std::size_t>(2 + 2 * k)];
-            total += (1.0 - r * r) / (1.0 - 2.0 * r * std::cos(omega - theta) + r * r)
-                   + (1.0 - r * r) / (1.0 - 2.0 * r * std::cos(omega + theta) + r * r);
+            total += (1.0 - r * r) / (1.0 - 2.0 * r * dspMath::Cos(omega - theta) + r * r)
+                   + (1.0 - r * r) / (1.0 - 2.0 * r * dspMath::Cos(omega + theta) + r * r);
         }
         return total;
     };
@@ -652,7 +555,7 @@ bool dispersionErrors(const DispersionFit& fit, int stages, int pairs, double om
         double omega = target;
         for (int iteration = 0; iteration < 4; ++iteration)
             omega -= (omega * delay + lag(omega) - 2.0 * pi * n) / (delay + groupDelay(omega));
-        cents[static_cast<std::size_t>(n - 2)] = 1200.0 * std::log2(omega / target);
+        cents[static_cast<std::size_t>(n - 2)] = 1200.0 * dspMath::Log2(omega / target);
     }
     return true;
 }
@@ -661,7 +564,7 @@ double worstOf(const std::array<double, maxFittedPartials>& cents, int partials)
 {
     double worst = 0.0;
     for (int n = 2; n <= partials; ++n)
-        worst = std::max(worst, std::abs(cents[static_cast<std::size_t>(n - 2)]));
+        worst = std::max(worst, dspMath::Abs(cents[static_cast<std::size_t>(n - 2)]));
     return worst;
 }
 
@@ -754,12 +657,12 @@ bool fitSections(DispersionFit& fit, int pairs, int stages, double omega1, doubl
         {
             int pivot = column;
             for (int row = column + 1; row < parameters; ++row)
-                if (std::abs(system[static_cast<std::size_t>(row)][static_cast<std::size_t>(column)])
-                    > std::abs(system[static_cast<std::size_t>(pivot)][static_cast<std::size_t>(column)]))
+                if (dspMath::Abs(system[static_cast<std::size_t>(row)][static_cast<std::size_t>(column)])
+                    > dspMath::Abs(system[static_cast<std::size_t>(pivot)][static_cast<std::size_t>(column)]))
                     pivot = row;
             std::swap(system[static_cast<std::size_t>(column)], system[static_cast<std::size_t>(pivot)]);
             const double diagonal = system[static_cast<std::size_t>(column)][static_cast<std::size_t>(column)];
-            solved = std::abs(diagonal) > 1.0e-300;
+            solved = dspMath::Abs(diagonal) > 1.0e-300;
             for (int row = column + 1; row < parameters && solved; ++row)
             {
                 const double factor = system[static_cast<std::size_t>(row)][static_cast<std::size_t>(column)] / diagonal;
@@ -830,7 +733,7 @@ DispersionDesign refineDispersion(const DispersionDesign& firstOrder, double fun
     {
         for (int k = pairs == 2 ? 0 : pairs - 1; k < pairs; ++k)
         {
-            fit[static_cast<std::size_t>(1 + 2 * k)] = std::exp(-2.0 * pi * 800.0 / sampleRate);
+            fit[static_cast<std::size_t>(1 + 2 * k)] = dspMath::Exp(-2.0 * pi * 800.0 / sampleRate);
             fit[static_cast<std::size_t>(2 + 2 * k)] = 2.0 * pi * (pairs == 2 ? 1250.0 * (k + 1) : 3000.0) / sampleRate;
         }
         if (!fitSections(fit, pairs, firstOrder.stages, omega1, inharmonicity, partials, cents))
@@ -844,7 +747,7 @@ DispersionDesign refineDispersion(const DispersionDesign& firstOrder, double fun
             {
                 const double r = fit[static_cast<std::size_t>(1 + 2 * k)];
                 const double theta = fit[static_cast<std::size_t>(2 + 2 * k)];
-                result.pair[static_cast<std::size_t>(k)] = { -2.0 * r * std::cos(theta), r * r };
+                result.pair[static_cast<std::size_t>(k)] = { -2.0 * r * dspMath::Cos(theta), r * r };
             }
             result.worstCents = worst;
         }
@@ -858,7 +761,7 @@ DispersionDesign designDispersion(double fundamental, double inharmonicity, doub
                                   bool refine = true) noexcept
 {
     const double omega1 = 2.0 * pi * fundamental / sampleRate;
-    const int partials = std::clamp(static_cast<int>(std::floor(std::min(5000.0, 0.2 * sampleRate) / fundamental)), 2, 12);
+    const int partials = std::clamp(static_cast<int>(dspMath::Floor(std::min(5000.0, 0.2 * sampleRate) / fundamental)), 2, 12);
     const auto lag = firstOrderLag;
     const auto groupDelay = firstOrderGroupDelay;
     const double infinity = std::numeric_limits<double>::infinity();
@@ -878,7 +781,7 @@ DispersionDesign designDispersion(double fundamental, double inharmonicity, doub
             for (int iteration = 0; iteration < 4; ++iteration)
                 omega -= (omega * delay + stages * lag(a, omega) - 2.0 * pi * n)
                        / (delay + stages * groupDelay(a, omega));
-            worst = std::max(worst, std::abs(1200.0 * std::log2(omega / target)));
+            worst = std::max(worst, dspMath::Abs(1200.0 * dspMath::Log2(omega / target)));
         }
         return worst;
     };
@@ -942,7 +845,7 @@ DispersionDesign designDispersion(double fundamental, double inharmonicity, doub
 
 Complex lossSectionResponse(const LossSectionDesign& s, double omega) noexcept
 {
-    const Complex z1 = std::exp(Complex(0.0, -omega));
+    const Complex z1 = dspMath::ExpI(-omega);
     const Complex z2 = z1 * z1;
     return (s.gain + s.n1 * z1 + s.n2 * z2) / (1.0 + s.a1 * z1 + s.a2 * z2);
 }
@@ -981,19 +884,15 @@ inline bool fastFinite(double x) noexcept { return protocodus::dsp::math::IsFini
 // (Acukoto.LoopPair); adding a half first would round 0.5 - 2^-54 up.
 ACUKOTO_FORCE_INLINE int floorInt(double x) noexcept
 {
-    const int whole = static_cast<int>(x);
-    return whole - (x < whole ? 1 : 0);
+    return dspMath::FloorToInt(x);
 }
 ACUKOTO_FORCE_INLINE int ceilInt(double x) noexcept
 {
-    const int whole = static_cast<int>(x);
-    return whole + (x > whole ? 1 : 0);
+    return dspMath::CeilToInt(x);
 }
 ACUKOTO_FORCE_INLINE int nearestInt(double x) noexcept
 {
-    const int whole = static_cast<int>(x);
-    const double rest = x - whole;
-    return whole + (rest >= 0.5 ? 1 : 0) - (rest <= -0.5 ? 1 : 0);
+    return dspMath::RoundToInt(x);
 }
 
 // y = x - (1 - z^-1)(c0 + c1 z^-1) / A(z) x: the section above with its unit
@@ -1181,7 +1080,7 @@ struct LoopDesign
         double longest = std::max(restLineDelay, (1.0 - lag) * loopDelay / lowest);
         for (std::size_t k = 0; k < bendRatios.size(); ++k)
             longest = std::max(longest, (1.0 - lagCycles[k]) * loopDelay / bendRatios[k]);
-        return static_cast<int>(std::min(std::ceil(longest) + 1.0, delayCapacity - 6.0));
+        return static_cast<int>(std::min(dspMath::Ceil(longest) + 1.0, delayCapacity - 6.0));
     }
 
     // Phase lag of everything in the loop but the line's whole samples and
@@ -1193,8 +1092,8 @@ struct LoopDesign
             lag += allpassLag(1, dispersion, 0.0, omega);
         for (int k = 0; k < dispersionPairs; ++k)
             lag += allpassLag(2, pair[static_cast<std::size_t>(k)][0], pair[static_cast<std::size_t>(k)][1], omega);
-        lag -= std::arg(lossSectionResponse(constantDesign, omega));
-        lag -= std::arg(lossSectionResponse(bendingDesign, omega));
+        lag -= dspMath::Arg(lossSectionResponse(constantDesign, omega));
+        lag -= dspMath::Arg(lossSectionResponse(bendingDesign, omega));
         return lag;
     }
 };
@@ -2204,7 +2103,7 @@ __attribute__((target("avx2,no-fma"))) void driveModesAvx(const ModeBank& bank, 
         for(int v=0;v<width/8;++v)sum[v]+=p[v]*f;
     }
     for(int v=0;v<width/8;++v)
-        __builtin_memcpy(drive+first+8*v,&sum[v],sizeof(V));
+        dspMath::MemCopy(drive+first+8*v,&sum[v],sizeof(V));
 }
 
 // The modes' pull on `coordinates` bar coordinates from `first`: each
@@ -2229,8 +2128,8 @@ __attribute__((target("avx2,no-fma"))) void pullOnBarAvx(const ModeBank& bank, s
         typedef float H __attribute__((vector_size(16)));
         typedef double D __attribute__((vector_size(32)));
         H low,high;
-        __builtin_memcpy(&low,&lane[c],sizeof(H));
-        __builtin_memcpy(&high,reinterpret_cast<const char*>(&lane[c])+sizeof(H),sizeof(H));
+        dspMath::MemCopy(&low,&lane[c],sizeof(H));
+        dspMath::MemCopy(&high,reinterpret_cast<const char*>(&lane[c])+sizeof(H),sizeof(H));
         const D sum=widenAvx(low)+widenAvx(high);
         pull[first+c]=(sum[0]+sum[1])+(sum[2]+sum[3]);
     }
@@ -2347,7 +2246,7 @@ __attribute__((target("avx2,fma"))) void driveModesFma(const ModeBank& bank, con
         for(int v=0;v<width/8;++v)sum[v]=__builtin_ia32_vfmaddps256(p[v],f,sum[v]);
     }
     for(int v=0;v<width/8;++v)
-        __builtin_memcpy(drive+first+8*v,&sum[v],sizeof(V));
+        dspMath::MemCopy(drive+first+8*v,&sum[v],sizeof(V));
 }
 
 // Fourteen registers hold thirteen coordinates' sums and the states (the
@@ -2372,8 +2271,8 @@ __attribute__((target("avx2,fma"))) void pullOnBarFma(const ModeBank& bank, std:
     for(std::size_t c=0;c<coordinates;++c)
     {
         H low,high;
-        __builtin_memcpy(&low,&lane[c],sizeof(H));
-        __builtin_memcpy(&high,reinterpret_cast<const char*>(&lane[c])+sizeof(H),sizeof(H));
+        dspMath::MemCopy(&low,&lane[c],sizeof(H));
+        dspMath::MemCopy(&high,reinterpret_cast<const char*>(&lane[c])+sizeof(H),sizeof(H));
         const D sum=widenAvx(low)+widenAvx(high);
         pull[first+c]=(sum[0]+sum[1])+(sum[2]+sum[3]);
     }
@@ -2561,8 +2460,8 @@ __attribute__((target("avx2,no-fma"))) BarVector transposeApplyAvx(const BarMatr
         last += *reinterpret_cast<const Double2*>(row + 4 * wide) * Double2 { v[j], v[j] };
     }
     BarVector out;
-    __builtin_memcpy(out.data(), r, sizeof(r));
-    __builtin_memcpy(out.data() + 4 * wide, &last, sizeof(last));
+    dspMath::MemCopy(out.data(), r, sizeof(r));
+    dspMath::MemCopy(out.data() + 4 * wide, &last, sizeof(last));
     return out;
 }
 
@@ -2583,8 +2482,8 @@ __attribute__((target("avx2,fma"))) BarVector transposeApplyFma(const BarMatrix&
         last = __builtin_ia32_vfmaddpd(*reinterpret_cast<const Double2*>(row + 4 * wide), Double2 { v[j], v[j] }, last);
     }
     BarVector out;
-    __builtin_memcpy(out.data(), r, sizeof(r));
-    __builtin_memcpy(out.data() + 4 * wide, &last, sizeof(last));
+    dspMath::MemCopy(out.data(), r, sizeof(r));
+    dspMath::MemCopy(out.data() + 4 * wide, &last, sizeof(last));
     return out;
 }
 #endif
@@ -2602,7 +2501,7 @@ std::array<std::array<T, N>, N> inverse(std::array<std::array<T, N>, N> a) noexc
     {
         std::size_t pivot = c;
         for (std::size_t i = c + 1; i < N; ++i)
-            if (std::abs(a[i][c]) > std::abs(a[pivot][c]))
+            if (dspMath::Abs(a[i][c]) > dspMath::Abs(a[pivot][c]))
                 pivot = i;
         std::swap(a[c], a[pivot]);
         std::swap(r[c], r[pivot]);
@@ -2624,6 +2523,10 @@ std::array<std::array<T, N>, N> inverse(std::array<std::array<T, N>, N> a) noexc
     return r;
 }
 
+// Standard normal (Box-Muller), cut at three deviations. Preserved over
+// Ziggurat because AcukotoPresets/KeyTouches/Strikes touch tables are
+// calibrated to Box-Muller's mapping; libm-free FastMath Log/Cos shifts draws
+// only by ULPs (Acukoto.Levels stays within 0.01 dB).
 struct Random
 {
     std::uint64_t state { 0x9e3779b97f4a7c15ull };
@@ -2644,7 +2547,7 @@ struct Random
     double gaussian() noexcept
     {
         const double u = (static_cast<double>(next() >> 11) + 1.0) * (1.0 / 9007199254740992.0);
-        return std::clamp(fastSqrt(-2.0 * std::log(u)) * std::cos(pi * bipolar()), -3.0, 3.0);
+        return dspMath::Clamp(fastSqrt(-2.0 * dspMath::Log(u)) * dspMath::Cos(pi * bipolar()), -3.0, 3.0);
     }
 };
 
@@ -2683,7 +2586,7 @@ void symmetricEigen(double* a, int n, double* values, double* e) noexcept
     {
         double scale = 0.0, h = 0.0;
         for (int k = 0; k < i; ++k)
-            scale += std::abs(d[k]);
+            scale += dspMath::Abs(d[k]);
         if (scale == 0.0)
         {
             e[i] = d[i - 1];
@@ -2702,7 +2605,7 @@ void symmetricEigen(double* a, int n, double* values, double* e) noexcept
                 h += d[k] * d[k];
             }
             double f = d[i - 1];
-            double g = f > 0.0 ? -std::sqrt(h) : std::sqrt(h);
+            double g = f > 0.0 ? -dspMath::Sqrt(h) : dspMath::Sqrt(h);
             e[i] = scale * g;
             h -= f * g;
             d[i - 1] = f - g;
@@ -2781,17 +2684,17 @@ void symmetricEigen(double* a, int n, double* values, double* e) noexcept
     constexpr double epsilon = 2.220446049250313e-16;
     for (int l = 0; l < n; ++l)
     {
-        largest = std::max(largest, std::abs(d[l]) + std::abs(e[l]));
+        largest = std::max(largest, dspMath::Abs(d[l]) + dspMath::Abs(e[l]));
         int m = l;
-        while (m < n - 1 && std::abs(e[m]) > epsilon * largest)
+        while (m < n - 1 && dspMath::Abs(e[m]) > epsilon * largest)
             ++m;
         if (m > l)
         {
-            for (int iteration = 0; iteration < 64 && std::abs(e[l]) > epsilon * largest; ++iteration)
+            for (int iteration = 0; iteration < 64 && dspMath::Abs(e[l]) > epsilon * largest; ++iteration)
             {
                 double g = d[l];
                 double p = (d[l + 1] - g) / (2.0 * e[l]);
-                double r = std::hypot(p, 1.0);
+                double r = dspMath::Hypot(p, 1.0);
                 if (p < 0.0)
                     r = -r;
                 d[l] = e[l] / (p + r);
@@ -2811,7 +2714,7 @@ void symmetricEigen(double* a, int n, double* values, double* e) noexcept
                     s2 = s;
                     g = c * e[i];
                     h = c * p;
-                    r = std::hypot(p, e[i]);
+                    r = dspMath::Hypot(p, e[i]);
                     e[i + 1] = s * r;
                     s = e[i] / r;
                     c = p / r;
@@ -2895,7 +2798,7 @@ Section sectionAt(const BodySpec& body, double x, bool hollow) noexcept
     const WoodSpec& wood = body.wood;
     Section s;
     s.width = body.headWidth + (body.tailWidth - body.headWidth) * x / body.length;
-    s.depth = body.endDepth + (body.middleDepth - body.endDepth) * std::sin(pi * x / body.length);
+    s.depth = body.endDepth + (body.middleDepth - body.endDepth) * dspMath::Sin(pi * x / body.length);
     const double crown = std::min(body.crown, 0.5 * s.depth);
     s.sideHeight = s.depth - crown;
     constexpr double step = 1.0e-3;
@@ -2916,14 +2819,14 @@ Section sectionAt(const BodySpec& body, double x, bool hollow) noexcept
             double modulus = wood.eL;
             if (hollow)
             {
-                const bool inner = std::abs(y) < wall && z > body.backThickness && z < inside;
+                const bool inner = dspMath::Abs(y) < wall && z > body.backThickness && z < inside;
                 if (inner)
                 {
                     hollowCells += 1.0;
                     continue;
                 }
                 // The back board's grain runs across: along the body it is T.
-                if (std::abs(y) < wall && z <= body.backThickness)
+                if (dspMath::Abs(y) < wall && z <= body.backThickness)
                     modulus = wood.eT;
             }
             count += 1.0;
@@ -3049,7 +2952,7 @@ StripSection stripSection(const BodySpec& body) noexcept
     {
         const double x = body.cavityStart + (i + 0.5) / samples * (body.cavityEnd - body.cavityStart);
         width += (body.headWidth + (body.tailWidth - body.headWidth) * x / body.length) / samples;
-        depth += (body.endDepth + (body.middleDepth - body.endDepth) * std::sin(pi * x / body.length)) / samples;
+        depth += (body.endDepth + (body.middleDepth - body.endDepth) * dspMath::Sin(pi * x / body.length)) / samples;
     }
     const double crown = std::min(body.crown, 0.5 * depth);
     StripSection s;
@@ -3138,7 +3041,7 @@ void stripMatrices(const BodySpec& body, const StripSection& s, double k, double
         const int i = e, j = (e + 1) % stripNodes;
         const double dy = s.y[static_cast<std::size_t>(j)] - s.y[static_cast<std::size_t>(i)];
         const double dz = s.z[static_cast<std::size_t>(j)] - s.z[static_cast<std::size_t>(i)];
-        const double b = std::sqrt(dy * dy + dz * dz), c = dy / b, sn = dz / b;
+        const double b = dspMath::Sqrt(dy * dy + dz * dz), c = dy / b, sn = dz / b;
         const WallStiffness w = wallStiffness(body, facetWall(e));
         const double rho = density * w.thickness;
         // Across the strip: linear (axial u and tangential v), Hermite
@@ -3242,7 +3145,7 @@ void wallDisplacement(const StripSection& s, const std::array<double, 3 * stripN
     const int i = e, j = (e + 1) % stripNodes;
     const double dy = s.y[static_cast<std::size_t>(j)] - s.y[static_cast<std::size_t>(i)];
     const double dz = s.z[static_cast<std::size_t>(j)] - s.z[static_cast<std::size_t>(i)];
-    const double b = std::sqrt(dy * dy + dz * dz), c = dy / b, sn = dz / b;
+    const double b = dspMath::Sqrt(dy * dy + dz * dz), c = dy / b, sn = dz / b;
     const auto node = [&] (int n, int d) { return shape[static_cast<std::size_t>(3 * n + d)]; };
     const double v1 = c * node(i, 0) + sn * node(i, 1), v2 = c * node(j, 0) + sn * node(j, 1);
     const double w1 = sn * node(i, 0) - c * node(i, 1), w2 = sn * node(j, 0) - c * node(j, 1);
@@ -3277,7 +3180,7 @@ void generalizedEigen(double* stiffness, double* mass, int n, double* values, do
         double d = m(j, j);
         for (int p = 0; p < j; ++p)
             d -= m(j, p) * m(j, p);
-        m(j, j) = std::sqrt(std::max(d, 1.0e-300));
+        m(j, j) = dspMath::Sqrt(std::max(d, 1.0e-300));
         for (int i = j + 1; i < n; ++i)
         {
             double sum = m(i, j);
@@ -3404,13 +3307,13 @@ void keepBeamModes(BodyWork& work, int n, int stride, BeamModes& out) noexcept
     double* a = work.matrix.data();
     for (int i = 0; i < n; ++i)
         for (int j = 0; j < n; ++j)
-            a[i * n + j] /= std::sqrt(work.mass[static_cast<std::size_t>(i)] * work.mass[static_cast<std::size_t>(j)]);
+            a[i * n + j] /= dspMath::Sqrt(work.mass[static_cast<std::size_t>(i)] * work.mass[static_cast<std::size_t>(j)]);
     symmetricEigen(a, n, work.values.data(), work.scratch.data());
     out = {};
     int rigid = 0;
     for (int j = 0; j < n && out.count < maxBeamModes; ++j)
     {
-        double frequency = std::sqrt(std::max(0.0, work.values[static_cast<std::size_t>(j)])) / (2.0 * pi);
+        double frequency = dspMath::Sqrt(std::max(0.0, work.values[static_cast<std::size_t>(j)])) / (2.0 * pi);
         const bool isRigid = frequency < 5.0;
         if (isRigid)
             frequency = restHz * (1.0 + 0.25 * rigid++);
@@ -3421,7 +3324,7 @@ void keepBeamModes(BodyWork& work, int n, int stride, BeamModes& out) noexcept
         out.rigid[k] = isRigid;
         for (int node = 0; node < beamNodes; ++node)
             out.shape[k][static_cast<std::size_t>(node)]
-                = a[j * n + stride * node] / std::sqrt(work.mass[static_cast<std::size_t>(stride * node)]);
+                = a[j * n + stride * node] / dspMath::Sqrt(work.mass[static_cast<std::size_t>(stride * node)]);
     }
 }
 
@@ -3505,7 +3408,7 @@ void wallModes(const BodySpec& body, double limit, BodyWork& work) noexcept
     // Every field is a double, so the bytes compare the specs exactly.
     static_assert(sizeof(BodySpec) == 34 * sizeof(double) && std::is_trivially_copyable<BodySpec>::value,
                   "BodySpec is compared as bytes");
-    if (work.wallsDesigned && work.wallsLimit == limit && std::memcmp(&work.wallsBody, &body, sizeof(BodySpec)) == 0)
+    if (work.wallsDesigned && work.wallsLimit == limit && dspMath::MemCmp(&work.wallsBody, &body, sizeof(BodySpec)) == 0)
         return;
     work.wallsDesigned = false;
     StripSection& s = work.strip;
@@ -3582,7 +3485,7 @@ void wallModes(const BodySpec& body, double limit, BodyWork& work) noexcept
         bool any = false;
         for (int q = 0; q < n; ++q)
         {
-            const double frequency = std::sqrt(std::max(0.0, values[q])) / (2.0 * pi);
+            const double frequency = dspMath::Sqrt(std::max(0.0, values[q])) / (2.0 * pi);
             if (frequency >= limit)
                 break;
             if (frequency < 20.0)
@@ -3631,7 +3534,7 @@ void wallModes(const BodySpec& body, double limit, BodyWork& work) noexcept
             candidates.order[c] = order;
             candidates.frequency[c] = frequency;
             candidates.topShare[c] = share;
-            const double scale = std::sqrt(2.0 / length);
+            const double scale = dspMath::Sqrt(2.0 / length);
             for (int node = 0; node < stripNodes; ++node)
                 for (int d = 0; d < 3; ++d)
                     candidates.shape[c][static_cast<std::size_t>(3 * node + d)] = scale * phi[static_cast<std::size_t>(4 * node + 1 + d)];
@@ -3682,7 +3585,7 @@ void wallModes(const BodySpec& body, double limit, BodyWork& work) noexcept
             const int i = e, j = (e + 1) % stripNodes;
             const double dy = s.y[static_cast<std::size_t>(j)] - s.y[static_cast<std::size_t>(i)];
             const double dz = s.z[static_cast<std::size_t>(j)] - s.z[static_cast<std::size_t>(i)];
-            const double b = std::sqrt(dy * dy + dz * dz), cs = dy / b, sn = dz / b;
+            const double b = dspMath::Sqrt(dy * dy + dz * dz), cs = dy / b, sn = dz / b;
             const auto& shape = out.shape[k];
             const double w1 = sn * shape[static_cast<std::size_t>(3 * i)] - cs * shape[static_cast<std::size_t>(3 * i + 1)];
             const double w2 = sn * shape[static_cast<std::size_t>(3 * j)] - cs * shape[static_cast<std::size_t>(3 * j + 1)];
@@ -3732,7 +3635,7 @@ void wallModes(const BodySpec& body, double limit, BodyWork& work) noexcept
                 best = c;
         }
         if (out.count < maxWallModes)
-            keep(best, std::sqrt(shares / candidates.topShare[static_cast<std::size_t>(best)]));
+            keep(best, dspMath::Sqrt(shares / candidates.topShare[static_cast<std::size_t>(best)]));
         first = last;
     }
     work.wallsBody = body;
@@ -3782,7 +3685,7 @@ int designBody(const InstrumentSpec& instrument, int stringCount, double fs, Bod
     const auto wallAlongAt = [&] (int order, double x)
     {
         const double u = (x - body.cavityStart) / cavity;
-        return u > 0.0 && u < 1.0 ? std::sin(order * pi * u) : 0.0;
+        return u > 0.0 && u < 1.0 ? dspMath::Sin(order * pi * u) : 0.0;
     };
 
     // The coordinates: the beam's modes and the walls' (unit modal mass),
@@ -3860,7 +3763,7 @@ int designBody(const InstrumentSpec& instrument, int stringCount, double fs, Bod
         {
             const double x = body.cavityStart + (ix + 0.5) * dx;
             const double curvature = (body.middleDepth - body.endDepth) * (pi / length) * (pi / length)
-                                   * std::sin(pi * x / length);
+                                   * dspMath::Sin(pi * x / length);
             const Section section = sectionAt(body, x, true);
             const double crown = std::min(body.crown, 0.5 * section.depth);
             // lever(y) = rise - crown (2y / width)^2, rise its value on the axis.
@@ -3953,7 +3856,7 @@ int designBody(const InstrumentSpec& instrument, int stringCount, double fs, Bod
     {
         const int m = walls.order[static_cast<std::size_t>(j)];
         return walls.volume[static_cast<std::size_t>(j)] * cavity / (m * pi)
-             * (std::cos(m * pi * from / cavity) - std::cos(m * pi * to / cavity));
+             * (dspMath::Cos(m * pi * from / cavity) - dspMath::Cos(m * pi * to / cavity));
     };
     for (int j = 0; j < walls.count; ++j)
         for (int i = 0; i < airSegments; ++i)
@@ -3978,8 +3881,8 @@ int designBody(const InstrumentSpec& instrument, int stringCount, double fs, Bod
     // moving across under it and the ji tilting with the top's slope between
     // its feet.
     const double heaveMass = body.bridgeMass, rockMass = body.bridgeMass / 3.0;
-    const double heaveStiffness = heaveMass * std::pow(2.0 * pi * body.bridgeHeaveHz, 2.0);
-    const double rockStiffness = rockMass * std::pow(2.0 * pi * body.bridgeRockHz, 2.0);
+    const double heaveStiffness = heaveMass * dspMath::Pow(2.0 * pi * body.bridgeHeaveHz, 2.0);
+    const double rockStiffness = rockMass * dspMath::Pow(2.0 * pi * body.bridgeRockHz, 2.0);
     for (int index = 0; index < stringCount; ++index)
     {
         const auto i = static_cast<std::size_t>(index);
@@ -4045,7 +3948,7 @@ int designBody(const InstrumentSpec& instrument, int stringCount, double fs, Bod
 
     for (int i = 0; i < n; ++i)
         for (int j = 0; j < n; ++j)
-            at(i, j) /= std::sqrt(mass[static_cast<std::size_t>(i)] * mass[static_cast<std::size_t>(j)]);
+            at(i, j) /= dspMath::Sqrt(mass[static_cast<std::size_t>(i)] * mass[static_cast<std::size_t>(j)]);
     symmetricEigen(work.matrix.data(), n, work.values.data(), work.scratch.data());
 
     // ---- Radiation: each mode's normal velocity over the box's surface,
@@ -4079,13 +3982,13 @@ int designBody(const InstrumentSpec& instrument, int stringCount, double fs, Bod
     {
         const double side = mic == 0 ? -1.0 : 1.0;  // the left one toward the head
         microphone[static_cast<std::size_t>(mic)] = { middleX + 0.5 * side * pairSpacing,
-                                                      -pairDistance * std::cos(pairElevation),
-                                                      middleZ + pairDistance * std::sin(pairElevation) };
+                                                      -pairDistance * dspMath::Cos(pairElevation),
+                                                      middleZ + pairDistance * dspMath::Sin(pairElevation) };
         // Toward the middle of the top, turned pairAngle toward its own side.
         const double turn = -side * pairAngle;
-        aim[static_cast<std::size_t>(mic)] = { -std::cos(pairElevation) * std::sin(turn),
-                                               std::cos(pairElevation) * std::cos(turn),
-                                               -std::sin(pairElevation) };
+        aim[static_cast<std::size_t>(mic)] = { -dspMath::Cos(pairElevation) * dspMath::Sin(turn),
+                                               dspMath::Cos(pairElevation) * dspMath::Cos(turn),
+                                               -dspMath::Sin(pairElevation) };
     }
 #if defined(ACUKOTO_RADIATION_DIAGNOSTICS)
     std::array<diagnostics::RadiationPatch, gridPoints> diagnosticPatches {};
@@ -4102,7 +4005,7 @@ int designBody(const InstrumentSpec& instrument, int stringCount, double fs, Bod
             const auto& at = microphone[static_cast<std::size_t>(mic)];
             const auto& toward = aim[static_cast<std::size_t>(mic)];
             const double dx = x - at[0], dy = y - at[1], dz = source - at[2];
-            const double r = std::sqrt(dx * dx + dy * dy + dz * dz);
+            const double r = dspMath::Sqrt(dx * dx + dy * dy + dz * dz);
             work.distance[static_cast<std::size_t>(path)][static_cast<std::size_t>(p)] = r;
             work.directivity[static_cast<std::size_t>(path)][static_cast<std::size_t>(p)]
                 = 0.5 * (1.0 + (dx * toward[0] + dy * toward[1] + dz * toward[2]) / r);
@@ -4186,13 +4089,13 @@ int designBody(const InstrumentSpec& instrument, int stringCount, double fs, Bod
     int count = 0;
     for (int j = 0; j < n && count < maxModes; ++j)
     {
-        const double frequency = std::sqrt(std::max(0.0, work.values[static_cast<std::size_t>(j)])) / (2.0 * pi);
+        const double frequency = dspMath::Sqrt(std::max(0.0, work.values[static_cast<std::size_t>(j)])) / (2.0 * pi);
         // The air flowing in at one hole and out at the other has no
         // stiffness: a mode at 0 Hz that nothing drives.
         if (!(frequency > 20.0) || frequency >= frequencyLimit)
             continue;
         const double* y = &work.matrix[static_cast<std::size_t>(j * n)];
-        const auto psi = [&] (int i) { return y[i] / std::sqrt(mass[static_cast<std::size_t>(i)]); };
+        const auto psi = [&] (int i) { return y[i] / dspMath::Sqrt(mass[static_cast<std::size_t>(i)]); };
         double rest = 0.0, box = 0.0, wall = 0.0, air = 0.0, bridge = 0.0;
         for (int f = 0; f < 3; ++f)
             for (int k = 0; k < families[f]->count; ++k)
@@ -4360,8 +4263,10 @@ int designBody(const InstrumentSpec& instrument, int stringCount, double fs, Bod
                                         * work.directivity[static_cast<std::size_t>(path)][static_cast<std::size_t>(p)]
                                         * pairDistance / r;
                     const double phase = wavenumber * (r - pairDistance);
-                    re += weight * std::cos(phase);
-                    im -= weight * std::sin(phase);
+                    double s = 0.0, c = 0.0;
+                    dspMath::SinCos(phase, s, c);
+                    re += weight * c;
+                    im -= weight * s;
                 }
             radiation[mic][0] = re;
             radiation[mic][1] = im;
@@ -4726,14 +4631,14 @@ void AcukotoEngine::prepare(double sampleRate, const AcukotoEngine* prepared)
         ? sampleRate : 48000.0;
     state_->room.Prepare(sampleRate_, prepared ? &prepared->state_->room : nullptr);
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
-    state_->renderModes=instrumentCpu::hasAvx2Fma()?runModesFma:instrumentCpu::hasAvx2()?runModesAvx:runModes;
-    state_->applyTransposed=instrumentCpu::hasAvx2Fma()?transposeApplyFma
-                           :instrumentCpu::hasAvx2()?transposeApplyAvx:transposeApplyPlain;
-    state_->fusedProcess=instrumentCpu::hasAvx2Fma();
+    state_->renderModes=dspMath::HasAvx2Fma()?runModesFma:dspMath::HasAvx2()?runModesAvx:runModes;
+    state_->applyTransposed=dspMath::HasAvx2Fma()?transposeApplyFma
+                           :dspMath::HasAvx2()?transposeApplyAvx:transposeApplyPlain;
+    state_->fusedProcess=dspMath::HasAvx2Fma();
 #endif
-    state_->outputSmoothing = 1.0 - std::exp(-1.0 / (0.01 * sampleRate_));
-    state_->bendSmoothing = 1.0 - std::exp(-controlPeriod / (0.01 * sampleRate_));
-    state_->waverPole = std::exp(-2.0 * pi * pressWaverHz * controlPeriod / sampleRate_);
+    state_->outputSmoothing = 1.0 - dspMath::Exp(-1.0 / (0.01 * sampleRate_));
+    state_->bendSmoothing = 1.0 - dspMath::Exp(-controlPeriod / (0.01 * sampleRate_));
+    state_->waverPole = dspMath::Exp(-2.0 * pi * pressWaverHz * controlPeriod / sampleRate_);
     // The one-pole's unit-variance normalization changes only with the rate.
     // Like waverPole, reset retains it and prepare recomputes it.
     state_->waverNormalization = fastSqrt(1.0 - state_->waverPole * state_->waverPole);
@@ -4767,7 +4672,7 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
     {
         Mode& mode = s.modes[static_cast<std::size_t>(index)];
         const double omega = 2.0 * pi * mode.frequency;
-        const double k = omega / std::tan(omega / (2.0 * fs));
+        const double k = omega / dspMath::Tan(omega / (2.0 * fs));
         const double damping = omega / mode.q;
         const double d0 = k * k + damping * k + omega * omega;
         mode.b0 = k / d0;
@@ -4813,10 +4718,10 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
         const double area = 0.25 * pi * spec.diameter * spec.diameter;
         voice.linearMass = material.density * area;
         const double waveSpeed = 2.0 * spec.length * 440.0
-            * std::pow(2.0, (spec.midiNote - 69) / 12.0 + spec.cents / 1200.0);
+            * dspMath::Pow(2.0, (spec.midiNote - 69) / 12.0 + spec.cents / 1200.0);
         voice.tension = voice.linearMass * waveSpeed * waveSpeed;
-        voice.impedance = std::sqrt(voice.tension * voice.linearMass);
-        const double secondMoment = pi * std::pow(spec.diameter, 4.0) / 64.0;
+        voice.impedance = dspMath::Sqrt(voice.tension * voice.linearMass);
+        const double secondMoment = pi * dspMath::Pow(spec.diameter, 4.0) / 64.0;
         const double modulus = material.youngModulus;
         const double constantLoss = material.constantLoss;
         const double bendingLoss = material.lossModulus / modulus;
@@ -4825,8 +4730,8 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
         // loss factor (d + 0.2) 8 sqrt(2) rho_a / (rho d) sqrt(nu / (2 pi f)),
         // so a decay rate pi f eta = airRoot sqrt(f) that rises with the
         // partial.
-        const double airRoot = pi * (spec.diameter * 1.0e3 + 0.2) * 8.0 * std::sqrt(2.0) * airDensity
-            / (material.density * spec.diameter) * std::sqrt(airViscosity / airDensity / (2.0 * pi));
+        const double airRoot = pi * (spec.diameter * 1.0e3 + 0.2) * 8.0 * dspMath::Sqrt(2.0) * airDensity
+            / (material.density * spec.diameter) * dspMath::Sqrt(airViscosity / airDensity / (2.0 * pi));
         voice.ji = index;
 
         // Both planes of one stretch of the string, at its tension.
@@ -4843,7 +4748,7 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
             // 13 cents flat. No koto measurement supports it, and Acustra
             // dropped the same correction by ear (Docs/decisions.md,
             // 2026-10-29).
-            const double airDecay = airRoot * std::sqrt(frequency);
+            const double airDecay = airRoot * dspMath::Sqrt(frequency);
             // The viscous loss at the fundamental goes with the air's in the
             // loop's gain; the section takes its rise above it.
             const double viscousDecay = material.viscousLoss * 4.0 * pi * pi * frequency * frequency;
@@ -4862,14 +4767,14 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
             const double fundamentalDecay = airDecay + viscousDecay + pi * frequency * constantLoss
                                           + bendingLossRate(1.0, inharmonicity, bendingLoss, frequency);
             const double omega0 = 2.0 * pi * frequency / fs;
-            const double sectionsAtFundamental = std::abs(lossSectionResponse(constantDesign, omega0))
-                                               * std::abs(lossSectionResponse(bendingDesign, omega0));
+            const double sectionsAtFundamental = dspMath::Abs(lossSectionResponse(constantDesign, omega0))
+                                               * dspMath::Abs(lossSectionResponse(bendingDesign, omega0));
             // The sections pass DC whole and lose more at every partial than
             // at the fundamental, so the loop's gain alone is its gain at
             // DC: kept under 1 so the loop stays passive, a bound that
             // stands 3 parts in 10000 above the largest gain any supported
             // key takes (C8 at 44.1 kHz, 0.99969).
-            const double gain = std::min(std::exp(-fundamentalDecay / frequency) * fixedEndRoundTripGain / sectionsAtFundamental,
+            const double gain = std::min(dspMath::Exp(-fundamentalDecay / frequency) * fixedEndRoundTripGain / sectionsAtFundamental,
                                          0.9999);
             // Dispersion (designDispersion), the line then solved so the
             // fundamental is exact once the junction exists and the ji's
@@ -4899,9 +4804,9 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
             pitch.glidePerEnergy = stretchModulus * area / (2.0 * voice.tension * waveSpeed * waveSpeed);
             const double frequency = waveSpeed / (2.0 * length);
             const double intrinsicDecay = designPlanes(length, pitch.planes, refine)
-                                        - std::log(fixedEndRoundTripGain) * frequency;
-            pitch.intrinsicT60 = 3.0 * std::log(10.0) / intrinsicDecay;
-            pitch.roundTrip = std::clamp(static_cast<int>(std::lround(fs / frequency)), 1, delayCapacity - 1);
+                                        - dspMath::Log(fixedEndRoundTripGain) * frequency;
+            pitch.intrinsicT60 = 3.0 * dspMath::Log(10.0) / intrinsicDecay;
+            pitch.roundTrip = std::clamp(static_cast<int>(dspMath::Lround(fs / frequency)), 1, delayCapacity - 1);
         };
         designPitch(voice.pitch, spec.length, true);
         voice.leftLength = std::max(0.05, body.stringSpan - spec.length);
@@ -4915,7 +4820,7 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
         for (int key = lowestKey; key <= highestKey; ++key)
             if (s.extensionString[static_cast<std::size_t>(key)] == index)
                 designPitch(s.extension[static_cast<std::size_t>(key)],
-                            waveSpeed / (2.0 * 440.0 * std::pow(2.0, (key - 69) / 12.0)), false);
+                            waveSpeed / (2.0 * 440.0 * dspMath::Pow(2.0, (key - 69) / 12.0)), false);
     }
 
     // ---- The junction ---------------------------------------------------
@@ -4954,7 +4859,7 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
         // differentiator, j tan(w / 2fs), gives it j w / 2fs; the part in
         // quadrature takes its j from PhaseNetwork.
         const double omega = 2.0 * pi * mode.frequency;
-        const double warp = omega / std::tan(omega / (2.0 * fs)) / (2.0 * fs);
+        const double warp = omega / dspMath::Tan(omega / (2.0 * fs)) / (2.0 * fs);
         bank.left[k] = static_cast<float>(mode.radiationLeft * warp);
         bank.right[k] = static_cast<float>(mode.radiationRight * warp);
         bank.leftQuadrature[k] = static_cast<float>(mode.radiationLeftQuadrature * warp);
@@ -5020,7 +4925,7 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
                     for (std::size_t i = 0; i < barCoordinates; ++i)
                     {
                         const Complex scaled = response * mode.participation[i];
-                        const double scaledReal = scaled.real(), scaledImaginary = scaled.imag();
+                        const double scaledReal = scaled.Real(), scaledImaginary = scaled.Imag();
                         for (std::size_t j = i; j < barCoordinates; ++j)
                         {
                             real.m[i][j] += scaledReal * mode.participation[j];
@@ -5050,7 +4955,7 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
                         admittance += inverted[port][k] * mobility[k][port];
                     const Complex zy = voice.impedance * admittance;
                     // R = (ZY - 1)/(1 + ZY); the loop carries -R.
-                    leads[static_cast<std::size_t>(plane)] = std::arg((1.0 - zy) / (1.0 + zy));
+                    leads[static_cast<std::size_t>(plane)] = dspMath::Arg((1.0 - zy) / (1.0 + zy));
                 }
                 return 0.5 * (leads[0] + leads[1]);
             };
@@ -5122,11 +5027,11 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
         // reach. The tension glide only raises the ratio, and so does a
         // left-hand press: its waver would have to stand 33 standard
         // deviations (1 / (2 pressForceSpread)) under its mean to undo it.
-        const double lowestRatio = std::pow(2.0, lowestPitchBend / 12.0) * std::pow(2.0, lowestHandPress / 12.0);
+        const double lowestRatio = dspMath::Pow(2.0, lowestPitchBend / 12.0) * dspMath::Pow(2.0, lowestHandPress / 12.0);
         // Rounded up with a sample to spare, as the lines are.
         const auto longestRoundTrip = [&] (const State::PitchDesign& pitch)
         {
-            return std::clamp(static_cast<int>(std::ceil(fs / (pitch.planes[0].frequency * lowestRatio))) + 1,
+            return std::clamp(static_cast<int>(dspMath::Ceil(fs / (pitch.planes[0].frequency * lowestRatio))) + 1,
                               pitch.roundTrip, delayCapacity - 1);
         };
         voice.normal.longest = voice.pitch.planes[0].longestLine(lowestRatio);
@@ -5241,7 +5146,7 @@ namespace
 // the time constant grows geometrically, to 6 s just short of 1.
 double handRate(double setting) noexcept
 {
-    return setting >= 1.0 ? 0.0 : 1.0 / (0.03 * std::pow(200.0, setting));
+    return setting >= 1.0 ? 0.0 : 1.0 / (0.03 * dspMath::Pow(200.0, setting));
 }
 
 double unitClamp(double x) noexcept { return x > 1.0 ? 1.0 : (x >= 0.0 ? x : 0.0); }
@@ -5320,7 +5225,7 @@ ACUKOTO_NOINLINE void AcukotoEngine::updateDamping(int string) noexcept
     // The thumb's tsume resting on the string stops it as a hand does.
     if (voice.thumbRest > 0)
         rate += handRate(0.0);
-    const double damping = rate > 0.0 ? std::exp(-rate / voice.frequency) : 1.0;
+    const double damping = rate > 0.0 ? dspMath::Exp(-rate / voice.frequency) : 1.0;
     voice.normal.setDamping(damping);
     voice.parallel.setDamping(damping);
     // A left-of-ji stroke releases onto that stretch. It must not instead
@@ -5337,7 +5242,7 @@ ACUKOTO_NOINLINE void AcukotoEngine::updateDamping(int string) noexcept
     else if (!voice.plucked && !voice.pluckedLeft && !voice.keyDown && !voice.sustained)
         left += s.sympathyRate;
     for (Loop* loop : { &voice.leftNormal, &voice.leftParallel })
-        loop->setDamping(left > 0.0 ? std::exp(-left * loop->loopDelay / sampleRate_) : 1.0);
+        loop->setDamping(left > 0.0 ? dspMath::Exp(-left * loop->loopDelay / sampleRate_) : 1.0);
 }
 
 void AcukotoEngine::setControls(const PlayingControls& controls) noexcept
@@ -5372,10 +5277,10 @@ void AcukotoEngine::setControls(const PlayingControls& controls) noexcept
         for (int index = 0; index < stringCount_; ++index)
             s.strings[static_cast<std::size_t>(index)].dampingDirty = true;
     if (c.pitchBend != previous.pitchBend)
-        s.bendTarget = std::pow(2.0, c.pitchBend / 12.0);
+        s.bendTarget = dspMath::Pow(2.0, c.pitchBend / 12.0);
     if (c.handPress != previous.handPress)
     {
-        s.handTarget = std::pow(2.0, c.handPress / 12.0);
+        s.handTarget = dspMath::Pow(2.0, c.handPress / 12.0);
         // The hand resting on the stretch beyond the ji comes and goes with
         // the press.
         if (s.handString >= 0 && (c.handPress != 0.0) != (previous.handPress != 0.0))
@@ -5636,13 +5541,15 @@ void AcukotoEngine::startScrape(bool suri, float velocity) noexcept
         const double centre = std::min(suri ? suriCentre : chirashiCentre, 0.4 * sampleRate_);
         const double q = suri ? suriQ : chirashiQ;
         const double w0 = 2.0 * pi * centre / sampleRate_;
-        const double alpha = std::sin(w0) / (2.0 * q);
+        double sinW0 = 0.0, cosW0 = 0.0;
+        dspMath::SinCos(w0, sinW0, cosW0);
+        const double alpha = sinW0 / (2.0 * q);
         const double norm = fastSqrt(sampleRate_ * q / (pi * centre));
         scrape.b0 = alpha / (1.0 + alpha) * norm;
         scrape.b2 = -scrape.b0;
-        scrape.a1 = -2.0 * std::cos(w0) / (1.0 + alpha);
+        scrape.a1 = -2.0 * cosW0 / (1.0 + alpha);
         scrape.a2 = (1.0 - alpha) / (1.0 + alpha);
-        scrape.force = (suri ? suriForce : chirashiForce) * s.instrument.pluckForce * touch * std::pow(v, 1.4);
+        scrape.force = (suri ? suriForce : chirashiForce) * s.instrument.pluckForce * touch * dspMath::Pow(v, 1.4);
         scrape.pluckAtEnd = suri ? 0.0f : velocity;
     }
 }
@@ -5672,7 +5579,7 @@ ACUKOTO_NOINLINE void AcukotoEngine::runScrapes() noexcept
         scrape.x1 = noise;
         scrape.y2 = scrape.y1;
         scrape.y1 = y;
-        const double force = scrape.force * std::sin(pi * stroke) * y;
+        const double force = scrape.force * dspMath::Sin(pi * stroke) * y;
         const double baseWave = force / (2.0 * voice.impedance);
         for (int plane = 0; plane < 2; ++plane)
         {
@@ -5972,7 +5879,7 @@ void AcukotoEngine::strike(int key, float velocity) noexcept
     State::Strike& hit = s.strike;
     hit.key = std::clamp(key, 0, strikeKeyCount - 1);
     const double speed = strikeKeys[static_cast<std::size_t>(hit.key)].touch * handSlowest
-                         * std::pow(handFastest / handSlowest, v);
+                         * dspMath::Pow(handFastest / handSlowest, v);
     hit.active = true;
     hit.samples = 0;
     hit.depth = 0.0;
@@ -5997,7 +5904,7 @@ void AcukotoEngine::setPressGlide(int string, double semitones, double seconds) 
     State& s = *state_;
     State::StringVoice& voice = s.strings[static_cast<std::size_t>(string)];
     const double amount = fastFinite(semitones) ? std::clamp(semitones, 0.0, 3.0) : 0.0;
-    voice.pressTarget = std::pow(2.0, amount / 12.0);
+    voice.pressTarget = dspMath::Pow(2.0, amount / 12.0);
     voice.raised = amount > 0.0 || s.notePress[static_cast<std::size_t>(string)] > 0.0;
     voice.dampingDirty = true;
     const double time = fastFinite(seconds) ? std::clamp(seconds, 0.0, 60.0) : 0.0;
@@ -6100,7 +6007,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
     // e26457).
     State::PluckMemory& memory = s.pluckMemory[static_cast<std::size_t>(index)];
     const double held = s.lastPlucked == index
-        ? std::exp(-static_cast<double>(s.clock - memory.at) / (repeatMemory * sampleRate_)) : 0.0;
+        ? dspMath::Exp(-static_cast<double>(s.clock - memory.at) / (repeatMemory * sampleRate_)) : 0.0;
     s.lastPlucked = index;
     const double fresh = fastSqrt(1.0 - held * held);
     memory.at = s.clock;
@@ -6170,10 +6077,11 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
     // degrees over five plucks), around the angle the normal share sets: the
     // share is the angle's sine squared.
     const double forceDeviation = deviation(1);
-    const double force = instrument.pluckForce * touch * std::pow(v, 1.4) * std::exp(0.14 * forceDeviation);
-    const double angle = std::asin(fastSqrt(std::clamp(controls.normalShare, 0.0, 1.0)))
+    const double force = instrument.pluckForce * touch * dspMath::Pow(v, 1.4) * dspMath::Exp(0.14 * forceDeviation);
+    const double angle = dspMath::Asin(fastSqrt(std::clamp(controls.normalShare, 0.0, 1.0)))
                        + 4.0 * pi / 180.0 * deviation(2);
-    const double normalShare = std::clamp(std::sin(angle) * std::sin(angle), 0.01, 0.9);
+    const double sinAngle = dspMath::Sin(angle);
+    const double normalShare = std::clamp(sinAngle * sinAngle, 0.01, 0.9);
 
     // Contact width and release time of the technique: a fingertip or the
     // tsume's edge. A harpist's finger touches at most 2 cm of string, which
@@ -6238,13 +6146,13 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
     // (estimated) is sharper.
     if (tsume && (style & cornerStroke) != 0 && (style & backStroke) == 0)
         contact = cornerContact;
-    release *= std::clamp(std::pow(v / 0.5, -1.4 * 1.2) * std::pow(touch, -1.2), 0.4, 10.0)
-             * std::exp(-1.2 * 0.14 * forceDeviation + 0.185 * deviation(3));
+    release *= std::clamp(dspMath::Pow(v / 0.5, -1.4 * 1.2) * dspMath::Pow(touch, -1.2), 0.4, 10.0)
+             * dspMath::Exp(-1.2 * 0.14 * forceDeviation + 0.185 * deviation(3));
     {
         const double pRef = std::clamp(1.0 - controls.pluckDistance / measuredOn, 0.5, 0.98);
         const double refCompliance = std::max(1.0e-4, pRef * (1.0 - pRef));
         const double pluckCompliance = std::max(1.0e-4, position * (1.0 - position));
-        release *= std::clamp(std::pow(pluckCompliance / refCompliance, 0.22), 0.72, 1.35);
+        release *= std::clamp(dspMath::Pow(pluckCompliance / refCompliance, 0.22), 0.72, 1.35);
     }
     voice.pluckedLeft = !speaking;
     voice.leftQuietSamples = 0;
@@ -6266,7 +6174,10 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
                        / (c * c * c * voice.linearMass);
         const double a = voice.muted ? ((4.0 * k + 1.0) - fastSqrt(8.0 * k + 1.0)) / (4.0 * k) : 0.0;
         const double w = 2.0 * pi * voice.frequency / sampleRate_;
-        const double delay = voice.muted ? std::atan2(a * std::sin(w), 1.0 - a * std::cos(w)) / w : 0.0;
+        double sinW = 0.0, cosW = 0.0;
+        if (voice.muted)
+            dspMath::SinCos(w, sinW, cosW);
+        const double delay = voice.muted ? dspMath::Atan2(a * sinW, 1.0 - a * cosW) / w : 0.0;
         for (Loop* loop : { &voice.normal, &voice.parallel })
         {
             if (!voice.muted)
@@ -6337,7 +6248,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
         // The displacement the held force sets, A = F x (L - x) / (T L), the
         // other way for the tsume's back.
         const double amplitude = force * pluckPoint * (segment - pluckPoint) / (voice.tension * segment)
-                               * std::sqrt(plane == 0 ? normalShare : 1.0 - normalShare)
+                               * fastSqrt(plane == 0 ? normalShare : 1.0 - normalShare)
                                * ((style & backStroke) != 0 ? -1.0 : 1.0);
         const double kink = amplitude * (1.0 / pluckPoint + 1.0 / (segment - pluckPoint));
         // The held string stays fixed at both ends, including where a broad
@@ -6356,7 +6267,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
         // gesture. Bound a future/custom design too, before indexing the
         // scratch wave; clipping only its count would change the wave shape.
         const double period = std::min(loop.loopDelay / releasedRatio, static_cast<double>(delayCapacity - 8));
-        const int count = static_cast<int>(std::ceil(period));
+        const int count = static_cast<int>(dspMath::Ceil(period));
         const double cellLength = 2.0 * segment / period;
         std::array<double, delayCapacity>& wave = s.pluckWave;
         double mean = 0.0;
@@ -6379,7 +6290,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
         // 1.25 to 5 kHz, the exponential 7.6 dB). Each kink reaching the
         // bridge arrives smoothed by that one-pole; over the loop's period it
         // runs circularly, starting from its steady state at the period's end.
-        const double pole = std::exp(-1.0 / (release * sampleRate_));
+        const double pole = dspMath::Exp(-1.0 / (release * sampleRate_));
         double weighted = 0.0, weight = 1.0;
         for (int k = count - 1; k >= 0; --k)
         {
@@ -6658,7 +6569,7 @@ ACUKOTO_NOINLINE void AcukotoEngine::runControlTick() noexcept
         if (voice.pressElapsed < voice.pressPeriods)
         {
             const double share = leastJerk(static_cast<double>(++voice.pressElapsed) / voice.pressPeriods);
-            voice.pressRatio = voice.pressFrom * std::pow(voice.pressTarget / voice.pressFrom, share);
+            voice.pressRatio = voice.pressFrom * dspMath::Pow(voice.pressTarget / voice.pressFrom, share);
         }
         else
         {
@@ -6861,8 +6772,8 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
         {
             bodyStringPower += plateForce[c] * bank.currentVelocity[c];
             report.maximumVelocityError = std::max(report.maximumVelocityError,
-                                                   std::abs(velocity[c] - bank.currentVelocity[c]));
-            report.maximumVelocity = std::max(report.maximumVelocity, std::abs(bank.currentVelocity[c]));
+                                                   dspMath::Abs(velocity[c] - bank.currentVelocity[c]));
+            report.maximumVelocity = std::max(report.maximumVelocity, dspMath::Abs(bank.currentVelocity[c]));
         }
         const double handPower = hand.shape ? hand.force * hand.velocity : 0.0;
         const double dt = 1.0 / sampleRate_;
@@ -6870,10 +6781,10 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
         report.bodyStringWork += dt * bodyStringPower;
         report.handWork += dt * handPower;
         report.modalInputWork += dt * bank.inputPower;
-        report.absoluteStringWork += dt * std::abs(stringPower);
-        report.absoluteSourceWork += dt * (std::abs(bodyStringPower) + std::abs(handPower));
-        report.absoluteJunctionResidual += dt * std::abs(stringPower - bodyStringPower);
-        report.absoluteModalResidual += dt * std::abs(bank.inputPower - bodyStringPower - handPower);
+        report.absoluteStringWork += dt * dspMath::Abs(stringPower);
+        report.absoluteSourceWork += dt * (dspMath::Abs(bodyStringPower) + dspMath::Abs(handPower));
+        report.absoluteJunctionResidual += dt * dspMath::Abs(stringPower - bodyStringPower);
+        report.absoluteModalResidual += dt * dspMath::Abs(bank.inputPower - bodyStringPower - handPower);
 #endif
 
         for (int index = 0; index < count; ++index)
@@ -7046,7 +6957,7 @@ double AcukotoEngine::bridgeMobilityMagnitude(double frequency, int string) cons
         const double p = mode.participation[static_cast<std::size_t>(string)];
         mobility += Complex(0.0, omega) / Complex(wm * wm - omega * omega, omega * wm / mode.q) * p * p;
     }
-    return std::abs(mobility);
+    return dspMath::Abs(mobility);
 }
 
 #if defined(ACUKOTO_ENERGY_DIAGNOSTICS)

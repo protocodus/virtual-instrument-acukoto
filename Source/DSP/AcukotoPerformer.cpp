@@ -1,7 +1,7 @@
 #include "AcukotoPerformer.h"
+#include "ProtocodusDSP/Math/FastMath.h"
 
 #include <algorithm>
-#include <cmath>
 #include <limits>
 
 namespace acukoto
@@ -264,6 +264,7 @@ void Performer::render(float* left, float* right, int numSamples) noexcept
 
 void Performer::Decimator::design(int factor) noexcept
 {
+    namespace math = protocodus::dsp::math;
     length = factor > 1 ? 2 * decimatorDelay * factor + 1 : 1;
     if (factor == 1)
     {
@@ -273,24 +274,14 @@ void Performer::Decimator::design(int factor) noexcept
     }
     // Cut off at 90% of the host Nyquist; beta 10 keeps the stopband
     // about 100 dB down.
-    constexpr double pi = 3.14159265358979323846, beta = 10.0;
-    const auto besselI0 = [] (double x)
-    {
-        double term = 1.0, sum = 1.0;
-        for (int k = 1; k < 40 && term > sum * 1.0e-16; ++k)
-        {
-            term *= x * x * 0.25 / (static_cast<double>(k) * k);
-            sum += term;
-        }
-        return sum;
-    };
+    constexpr double beta = 10.0;
     const double cutoff = 0.45 / factor, middle = (length - 1) * 0.5;
     double sum = 0.0;
     for (int i = 0; i < length; ++i)
     {
         const double n = i - middle, r = n / middle;
-        const double sinc = n == 0.0 ? 2.0 * cutoff : std::sin(2.0 * pi * cutoff * n) / (pi * n);
-        taps[static_cast<std::size_t>(i)] = sinc * besselI0(beta * std::sqrt(std::max(0.0, 1.0 - r * r)));
+        const double sinc = n == 0.0 ? 2.0 * cutoff : math::Sin(math::kTwoPi * cutoff * n) / (math::kPi * n);
+        taps[static_cast<std::size_t>(i)] = sinc * math::BesselI0(beta * math::Sqrt(math::Max(0.0, 1.0 - r * r)));
         sum += taps[static_cast<std::size_t>(i)];
     }
     for (int i = 0; i < length; ++i)
@@ -307,45 +298,25 @@ void Performer::Decimator::clear() noexcept
 void Performer::Decimator::push(double left, double right) noexcept
 {
     cursor = (cursor == 0 ? length : cursor) - 1;
-#if defined(__clang__) || defined(__GNUC__)
-    typedef double Stereo __attribute__((vector_size(16), aligned(8), may_alias));
-    static_assert(alignof(Stereo) == 8, "unaligned 128-bit stereo vector");
-    const Stereo frame { left, right };
-    *reinterpret_cast<Stereo*>(history[static_cast<std::size_t>(cursor)].data()) = frame;
-    *reinterpret_cast<Stereo*>(history[static_cast<std::size_t>(cursor + length)].data()) = frame;
-#else
-    history[static_cast<std::size_t>(cursor)] = { left, right };
-    history[static_cast<std::size_t>(cursor + length)] = { left, right };
-#endif
+    const protocodus::dsp::math::Double2 frame = protocodus::dsp::math::Double2::Of(left, right);
+    frame.Store(history[static_cast<std::size_t>(cursor)].data());
+    frame.Store(history[static_cast<std::size_t>(cursor + length)].data());
 }
 
 // The two channels keep independent sums in the original tap order.
 // Parallelize channels, not taps: no reassociation of the FIR's recurrence.
 void Performer::Decimator::output(float& left, float& right) const noexcept
 {
-#if defined(__clang__) || defined(__GNUC__)
-    typedef double Stereo __attribute__((vector_size(16), aligned(8), may_alias));
     const auto* window = history.data() + cursor;
-    Stereo sum { 0.0, 0.0 };
+    auto sum = protocodus::dsp::math::Double2::Splat(0.0);
     for (int i = 0; i < length; ++i)
     {
         const double tap = taps[static_cast<std::size_t>(i)];
-        sum += Stereo { tap, tap } * *reinterpret_cast<const Stereo*>(window[i].data());
+        sum += protocodus::dsp::math::Double2::Splat(tap)
+             * protocodus::dsp::math::Double2::Load(window[i].data());
     }
     left = static_cast<float>(sum[0]);
     right = static_cast<float>(sum[1]);
-#else
-    const auto* window = history.data() + cursor;
-    double sumL = 0.0, sumR = 0.0;
-    for (int i = 0; i < length; ++i)
-    {
-        const double tap = taps[static_cast<std::size_t>(i)];
-        sumL += tap * window[i][0];
-        sumR += tap * window[i][1];
-    }
-    left = static_cast<float>(sumL);
-    right = static_cast<float>(sumR);
-#endif
 }
 
 } // namespace acukoto

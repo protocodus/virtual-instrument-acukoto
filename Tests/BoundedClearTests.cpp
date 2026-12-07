@@ -23,6 +23,7 @@
 #include "EngineTestImplementation.h"
 #include "DSP/AcukotoPresets.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>

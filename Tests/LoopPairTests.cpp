@@ -9,8 +9,10 @@
 #include "DSP/AcukotoPresets.h"
 
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 
 // AcukotoEngine keeps its state private, and its type with it; this is the

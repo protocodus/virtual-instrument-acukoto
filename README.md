@@ -17,6 +17,8 @@ One demo per factory preset, one for each tuning: the opening of *Sakura sakura*
 
 ## Version history
 
+- **0.25.25** (source candidate) — Pinned `ProtocodusDSP` to v0.24.0 (`de0a955`) and replaced standard `<cmath>` / `<complex>` / `<cstring>` and local CPU feature detection with the shared libm-free math, complex arithmetic, and bending-loss helpers across the engine and Performer; output shifts by ULP rounding only (`Acukoto.Levels` within 0.01 dB).
+
 - **0.25.24** (source candidate) — The stereo room now uses ten directional image-source reflections and a diffuse tail shared with Acustra and Aculele. Its low end decays in 1.1 seconds and its 4 kHz band in 0.45 seconds. The first floor reflection reaches both microphones at 4.6 ms.
 
 - **0.25.23** (source candidate) — A key-up follows its original tuning through a switch. When both tunings have played the same key, the first release ends the older press. A release from a tuning whose fade has finished leaves a later note playing. The same applies when two pitches take turns on one string and the first pitch is played again. Turning back during the 20 ms fade now returns smoothly from the current level.

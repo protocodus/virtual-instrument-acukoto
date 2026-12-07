@@ -59,7 +59,7 @@ int main()
     }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
-    if (!instrumentCpu::hasAvx2())
+    if (!protocodus::dsp::math::HasAvx2())
         return 0; // This dispatch is not used on a CPU without AVX2.
     auto bank = std::make_unique<acukoto::ModeBank>();
     std::uint32_t state = 0x19831117U;
@@ -178,7 +178,7 @@ int main()
     // magnitude: these random sums of up to 424 terms cancel, so their
     // rounding is relative to the terms, not to each result, and one missing
     // or doubled term (about a twentieth of the largest result) still fails.
-    if (!instrumentCpu::hasAvx2Fma())
+    if (!protocodus::dsp::math::HasAvx2Fma())
         return 0;
     const auto near = [](const double* reference, const double* actual, std::size_t n, double tolerance)
     {
