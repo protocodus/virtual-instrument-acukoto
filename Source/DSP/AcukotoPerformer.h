@@ -20,6 +20,7 @@
 #include "OutputStage.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Oversampling/LinearPhaseHalfband.h"
 
 #include <array>
 #include <memory>
@@ -73,25 +74,10 @@ public:
 
 private:
     // A linear-phase Kaiser-windowed sinc, as Ceres decimates: 62 taps per
-    // factor, so its delay is 31 host samples at 2x and 4x alike. Kept local
-    // rather than ProtocodusDSP's IntegerFactorDecimator (even tap count
-    // factor * tapsPerPhase yields 30.75/30.875 delay instead of exact 31),
-    // while using ProtocodusDSP Math/FastMath/Simd without <cmath>.
+    // factor, so its delay is 31 host samples at 2x and 4x alike.
     static constexpr int decimatorDelay = 31;
-    struct Decimator
-    {
-        static constexpr int maxTaps = 2 * decimatorDelay * maxOversampling + 1;
-        int length { 1 };
-        int cursor { 0 };
-        std::array<double, maxTaps> taps {};
-        // Each stereo frame is written twice, so the newest `length` frames are contiguous.
-        std::array<std::array<double, 2>, 2 * maxTaps> history {};
-
-        void design(int factor) noexcept;
-        void clear() noexcept;
-        void push(double left, double right) noexcept;
-        void output(float& left, float& right) const noexcept;
-    };
+    using Decimator = protocodus::dsp::oversampling::IntegerFactorDecimator<
+        2 * decimatorDelay, maxOversampling, protocodus::dsp::math::Double2, 1>;
 
     // Runs the output stage. Once its delay holds only silence the stage is
     // reset and skipped while the silence lasts, as a sleeping engine is, so

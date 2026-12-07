@@ -1,9 +1,12 @@
 #include "AcukotoEngine.h"
+#include "ProtocodusDSP/Control/Smoother.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
+#include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/Complex.h"
 #include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
 #include "AcukotoStrikes.h"
 #include "PluckShape.h"
@@ -98,12 +101,6 @@ double strokeSpeed(double velocity) noexcept
 // next stroke, at most this long (estimated).
 constexpr double thumbRestLongest = 0.2;
 constexpr int maxScheduled = 64;
-
-// The minimum-jerk path, 0 at t = 0 to 1 at t = 1, at rest at both ends.
-constexpr double leastJerk(double t) noexcept
-{
-    return t <= 0.0 ? 0.0 : (t >= 1.0 ? 1.0 : t * t * t * (10.0 + t * (-15.0 + 6.0 * t)));
-}
 
 // The techniques the free keys A0 to C-sharp 2 play (AcukotoEngine::noteOn).
 // The koto guides that name them: Pro Musica Nipponia, "Koto"
@@ -274,195 +271,12 @@ inline double bendingLossRate(double partial, double inharmonicity, double facto
     return protocodus::dsp::filters::BendingLossRate(partial, inharmonicity, factor, fundamental);
 }
 
-Complex insideRoot(Complex u) noexcept
-{
-    const Complex sum = 2.0 - u;
-    const Complex root = dspMath::Sqrt(sum * sum - 4.0);
-    const Complex first = 0.5 * (sum + root);
-    const Complex second = 0.5 * (sum - root);
-    return dspMath::Abs(first) < dspMath::Abs(second) ? first : second;
-}
-
 inline LossSectionDesign bendingLossSection(double factor, double inharmonicity,
                                             double fundamental, double sampleRate) noexcept
 {
     return protocodus::dsp::filters::DesignBendingLoss(factor, inharmonicity, fundamental, sampleRate);
 }
 
-LossSectionDesign constantLossSection(double delta, double airRoot, double viscous, double inharmonicity,
-                                      double fundamental, double sampleRate) noexcept
-{
-    LossSectionDesign section;
-    if (!(delta > 0.0 || airRoot > 0.0 || viscous > 0.0) || !(inharmonicity >= 0.0) || !(fundamental > 0.0)
-        || !(sampleRate > 0.0))
-        return section;
-    constexpr double decibelsPerNeper = 8.685889638065035;
-    const double topHz = std::min(0.45 * sampleRate, 20000.0);
-    double below = 1.0;
-    double above = topHz / fundamental + 1.0;
-    if (!(stretchedPartial(2.0, inharmonicity) * fundamental < topHz))
-        return section;
-    for (int iteration = 0; iteration < 48; ++iteration)
-    {
-        const double middle = 0.5 * (below + above);
-        if (stretchedPartial(middle, inharmonicity) * fundamental < topHz)
-            below = middle;
-        else
-            above = middle;
-    }
-    const double top = below;
-    const auto rateAt = [&] (double partial)
-    {
-        const double frequency = fundamental * stretchedPartial(partial, inharmonicity);
-        return pi * frequency * delta + airRoot * (dspMath::Sqrt(frequency) - dspMath::Sqrt(fundamental))
-             + viscous * 4.0 * pi * pi * (frequency * frequency - fundamental * fundamental);
-    };
-    const auto partialAt = [&] (double rate)
-    {
-        double lower = 1.0;
-        double upper = top;
-        if (rateAt(upper) <= rate)
-            return upper;
-        if (rateAt(lower) >= rate)
-            return lower;
-        for (int iteration = 0; iteration < 48; ++iteration)
-        {
-            const double middle = 0.5 * (lower + upper);
-            if (rateAt(middle) < rate)
-                lower = middle;
-            else
-                upper = middle;
-        }
-        return 0.5 * (lower + upper);
-    };
-    double lowest = std::max(2.0, partialAt(3.0 / decibelsPerNeper));
-    if (!(lowest < 0.8 * top))
-        lowest = std::max(2.0, std::min(lowest, 0.25 * top));
-    double highest = std::min(top, partialAt(300.0 / decibelsPerNeper));
-    highest = std::max(highest, std::min(top, 1.5 * lowest));
-    if (!(highest > lowest))
-        return section;
-    constexpr int bandCount = 12;
-    constexpr int tailCount = 4;
-    const bool tail = top > 1.05 * highest;
-    const int count = bandCount + (tail ? tailCount : 0);
-    double u[bandCount + tailCount] {};
-    double target[bandCount + tailCount] {};
-    double weight[bandCount + tailCount] {};
-    double loss[bandCount + tailCount] {};
-    for (int index = 0; index < count; ++index)
-    {
-        const bool inBand = index < bandCount;
-        const double partial = inBand
-            ? lowest * dspMath::Pow(highest / lowest,
-                                    static_cast<double>(index) / (bandCount - 1))
-            : highest * dspMath::Pow(top / highest,
-                                     static_cast<double>(index - bandCount + 1) / tailCount);
-        const double half = pi * fundamental
-            * stretchedPartial(partial, inharmonicity) / sampleRate;
-        const double sinHalf = dspMath::Sin(half);
-        u[index] = 4.0 * sinHalf * sinHalf;
-        loss[index] = rateAt(partial) / fundamental;
-        target[index] = dspMath::Expm1(2.0 * loss[index]);
-        weight[index] = (inBand ? 1.0 : 0.1) / target[index];
-    }
-    const double first = u[0];
-    const double last = u[bandCount - 1];
-    if (!(first > 0.0) || !(last > first))
-        return section;
-    constexpr double lowerCorners[] { -0.25, 0.10, 0.15, 0.20 };
-    constexpr double upperCorners[] { 0.90, 0.95, 1.00, 1.05, 1.50 };
-    double bestError = std::numeric_limits<double>::infinity();
-    double bestU1 = 0.0, bestU2 = 0.0, bestA = 0.0, bestB = 0.0;
-    for (const double lowerCorner : lowerCorners)
-        for (const double upperCorner : upperCorners)
-        {
-            const double u1 = first * dspMath::Pow(last / first, lowerCorner);
-            const double u2 = first * dspMath::Pow(last / first, upperCorner);
-            double s11 = 0.0, s12 = 0.0, s22 = 0.0, r1 = 0.0, r2 = 0.0;
-            for (int index = 0; index < count; ++index)
-            {
-                const double denominator = (1.0 + u[index] / u1) * (1.0 + u[index] / u2);
-                const double phi1 = weight[index] * u[index] / denominator;
-                const double phi2 = phi1 * u[index];
-                const double y = weight[index] * target[index];
-                s11 += phi1 * phi1;
-                s12 += phi1 * phi2;
-                s22 += phi2 * phi2;
-                r1 += phi1 * y;
-                r2 += phi2 * y;
-            }
-            const double determinant = s11 * s22 - s12 * s12;
-            double a = 0.0, b = 0.0;
-            if (determinant > 1.0e-12 * s11 * s22)
-            {
-                a = (r1 * s22 - r2 * s12) / determinant;
-                b = (r2 * s11 - r1 * s12) / determinant;
-            }
-            if (!(a >= 0.0) || !(a + 4.0 * b >= 0.0))
-            {
-                a = s11 > 0.0 ? r1 / s11 : 0.0;
-                b = 0.0;
-            }
-            if (!(a > 0.0) || !dspMath::IsFinite(a) || !dspMath::IsFinite(b))
-                continue;
-            double error = 0.0;
-            for (int index = 0; index < bandCount; ++index)
-            {
-                const double denominator = (1.0 + u[index] / u1) * (1.0 + u[index] / u2);
-                const double fitted = 0.5 * dspMath::Log1p(
-                    (a * u[index] + b * u[index] * u[index]) / denominator);
-                error = std::max(error, dspMath::Abs(fitted / loss[index] - 1.0));
-            }
-            if (error < bestError)
-            {
-                bestError = error;
-                bestU1 = u1;
-                bestU2 = u2;
-                bestA = a;
-                bestB = b;
-            }
-        }
-    if (!(bestError < std::numeric_limits<double>::infinity()))
-        return section;
-    const double zero1 = insideRoot(Complex(-bestU1, 0.0)).Real();
-    const double zero2 = insideRoot(Complex(-bestU2, 0.0)).Real();
-    const double b1 = -(zero1 + zero2);
-    const double b2 = zero1 * zero2;
-    const double p = 1.0 / bestU1 + 1.0 / bestU2 + bestA;
-    const double q = 1.0 / (bestU1 * bestU2) + bestB;
-    double a1 = 0.0, a2 = 0.0;
-    if (q != 0.0)
-    {
-        const Complex discriminant = dspMath::Sqrt(Complex(p * p - 4.0 * q, 0.0));
-        const Complex pole1 = insideRoot((-p + discriminant) / (2.0 * q));
-        const Complex pole2 = insideRoot((-p - discriminant) / (2.0 * q));
-        a1 = -(pole1 + pole2).Real();
-        a2 = (pole1 * pole2).Real();
-    }
-    else
-    {
-        a1 = -insideRoot(Complex(-1.0 / p, 0.0)).Real();
-    }
-    const double gain = (1.0 + a1 + a2) / (1.0 + b1 + b2);
-    if (!dspMath::IsFinite(a1) || !dspMath::IsFinite(a2) || !dspMath::IsFinite(gain)
-        || !(gain > 0.0) || !(dspMath::Abs(a2) < 1.0) || !(dspMath::Abs(a1) < 1.0 + a2)
-        || !(dspMath::Abs(b2) < 1.0) || !(dspMath::Abs(b1) < 1.0 + b2))
-        return section;
-    section.gain = gain;
-    section.a1 = a1;
-    section.a2 = a2;
-    section.n1 = gain * b1;
-    section.n2 = gain * b2;
-    return section;
-}
-
-// Second-order Thiran allpass for a delay of `samples` (Acustra 1.9.0).
-void thiranCoefficients(double samples, double& a1, double& a2) noexcept
-{
-    a1 = -2.0 * (samples - 2.0) / (samples + 1.0);
-    a2 = (samples - 2.0) * (samples - 1.0) / ((samples + 1.0) * (samples + 2.0));
-}
 // End of the code copied from Acustra.
 // ---------------------------------------------------------------------------
 
@@ -861,9 +675,9 @@ Complex lossSectionResponse(const LossSectionDesign& s, double omega) noexcept
 #define ACUKOTO_NOINLINE
 #endif
 
+using Double2 = dspMath::Double2;
 #if defined(__clang__) || defined(__GNUC__)
 typedef float Float4 __attribute__((vector_size(16), aligned(4), may_alias));
-typedef double Double2 __attribute__((vector_size(16), aligned(8), may_alias));
 static_assert(alignof(Float4) == 4 && alignof(Double2) == 8, "unaligned 128-bit SIMD vectors");
 
 ACUKOTO_FORCE_INLINE double fastAbs(double x) noexcept { return protocodus::dsp::math::Abs(x); }
@@ -896,67 +710,37 @@ ACUKOTO_FORCE_INLINE int nearestInt(double x) noexcept
 }
 
 // y = x - (1 - z^-1)(c0 + c1 z^-1) / A(z) x: the section above with its unit
-// gain at DC exact in any precision (Acustra's StringLoop runs its loss
-// sections this way).
-struct UnitDcSection
-{
-    double c0 { 0.0 }, c1 { 0.0 }, a1 { 0.0 }, a2 { 0.0 };
-    double previousInput { 0.0 }, previousDifference { 0.0 };
-    double u1 { 0.0 }, u2 { 0.0 };
-    bool active { false };
+// gain at DC exact in any precision (ProtocodusDSP/Filters/StringLoss.h).
+using UnitDcSection = protocodus::dsp::filters::UnitDcSection<double>;
 
-    void design(const LossSectionDesign& s) noexcept
-    {
-        active = s.gain != 1.0 || s.a1 != 0.0 || s.a2 != 0.0;
-        c0 = 1.0 - s.gain;
-        c1 = s.n2 - s.a2;
-        a1 = s.a1;
-        a2 = s.a2;
-    }
-    void reset() noexcept { previousInput = previousDifference = u1 = u2 = 0.0; }
-    double process(double x) noexcept
-    {
-        if (!active)
-            return x;
-        const double difference = x - previousInput;
-        previousInput = x;
-        const double w = c0 * difference + c1 * previousDifference;
-        previousDifference = difference;
-        const double u = w - a1 * u1 - a2 * u2;
-        u2 = u1;
-        u1 = u;
-        return x - u;
-    }
-#if defined(__clang__) || defined(__GNUC__)
-    // Only paired polarisations of one stretch: designPlanes supplies the
-    // same active flag and loss coefficients to both, with separate history.
-    ACUKOTO_FORCE_INLINE static Double2 processPair(UnitDcSection& a, UnitDcSection& b, Double2 x) noexcept
-    {
-        if (!a.active)
-            return x;
-        const Double2 prevIn { a.previousInput, b.previousInput };
-        const Double2 diff = x - prevIn;
-        a.previousInput = x[0];
-        b.previousInput = x[1];
-        const Double2 prevDiff { a.previousDifference, b.previousDifference };
-        const Double2 c0v { a.c0, a.c0 };
-        const Double2 c1v { a.c1, a.c1 };
-        const Double2 w = c0v * diff + c1v * prevDiff;
-        a.previousDifference = diff[0];
-        b.previousDifference = diff[1];
-        const Double2 u1v { a.u1, b.u1 };
-        const Double2 u2v { a.u2, b.u2 };
-        const Double2 a1v { a.a1, a.a1 };
-        const Double2 a2v { a.a2, a.a2 };
-        const Double2 u = w - a1v * u1v - a2v * u2v;
-        a.u2 = u1v[0];
-        b.u2 = u1v[1];
-        a.u1 = u[0];
-        b.u1 = u[1];
-        return x - u;
-    }
-#endif
-};
+// Only paired polarisations of one stretch: designPlanes supplies the
+// same active flag and loss coefficients to both, with separate history.
+ACUKOTO_FORCE_INLINE Double2 processUnitDcPair(UnitDcSection& a, UnitDcSection& b, Double2 x) noexcept
+{
+    if (!a.active)
+        return x;
+    const Double2 prevIn = Double2::Of(a.previousInput, b.previousInput);
+    const Double2 diff = x - prevIn;
+    a.previousInput = x[0];
+    b.previousInput = x[1];
+    const Double2 prevDiff = Double2::Of(a.previousDifference, b.previousDifference);
+    const Double2 c0v = Double2::Splat(a.c0);
+    const Double2 c1v = Double2::Splat(a.c1);
+    const Double2 w = dspMath::MulAdd(c1v * prevDiff, c0v, diff);
+    a.previousDifference = diff[0];
+    b.previousDifference = diff[1];
+    const Double2 u1v = Double2::Of(a.u1, b.u1);
+    const Double2 u2v = Double2::Of(a.u2, b.u2);
+    const Double2 a1v = Double2::Splat(a.a1);
+    const Double2 a2v = Double2::Splat(a.a2);
+    const Double2 u = dspMath::MulSub(dspMath::MulSub(w, a1v, u1v), a2v, u2v);
+    const Double2 flushed = dspMath::FlushDenormal(u);
+    a.u2 = u1v[0];
+    b.u2 = u1v[1];
+    a.u1 = flushed[0];
+    b.u1 = flushed[1];
+    return x - u;
+}
 
 // The frequency ratios at which setup measures each loop's phase lag for the
 // pitch bend and the tension glide: every quarter semitone over the bend's
@@ -1032,14 +816,20 @@ constexpr bool bendRatiosOnGrid() noexcept
 }
 static_assert(bendRatiosOnGrid(), "bendRatios steps by a quarter semitone from -12 to +16");
 
+// ProtocodusDSP::filters::Thiran2Coefficients clamps fractional delays below
+// 1.0001 up to 1.0001. Placing the short-line first/second-order cut at
+// 2.0001 keeps every second-order fraction strictly inside (1.0001, 2.0001]
+// below eight samples so tap switches join without a phase discontinuity.
+constexpr double firstOrderDelayCutoff = 2.0001;
+
 // The line's whole samples for a delay of `samples`, leaving the Thiran
 // section a fraction in [1.3, 2.3): about 2, where the section is a pure
 // delay at every frequency (Loop::setLineDelay). Below eight samples use
-// (1, 2], joining adjacent taps through exact integer delays. The ordinary
-// 1.3/2.3 tap switch has a substantial phase gap near Nyquist.
+// (1.0001, 2.0001], joining adjacent taps through exact integer delays. The
+// ordinary 1.3/2.3 tap switch has a substantial phase gap near Nyquist.
 int wholeFor(double samples) noexcept
 {
-    return samples < 8.0 ? std::max(1, ceilInt(samples - 2.0))
+    return samples < 8.0 ? std::max(1, ceilInt(samples - firstOrderDelayCutoff))
                          : floorInt(samples - 1.3);
 }
 
@@ -1196,8 +986,8 @@ struct Loop
         tx1 = tx2 = ty1 = ty2 = last = 0.0;
         dispersionState.fill(0.0);
         pairState = {};
-        constantLoss.reset();
-        bendingLoss.reset();
+        constantLoss.Reset();
+        bendingLoss.Reset();
         muteState = 0.0;
     }
 
@@ -1235,7 +1025,7 @@ struct Loop
         // an enormous (and unstable) Thiran fraction, and every line within
         // what a clear zeroes (reach).
         samples = std::clamp(samples, minimumLineDelay, static_cast<double>(longest));
-        const bool useFirstOrder = samples <= 2.0;
+        const bool useFirstOrder = samples <= firstOrderDelayCutoff;
         const double current = samples - whole;
         if (samples >= 8.0 && !firstOrder && current >= 1.1 && current < 2.3)
         {
@@ -1262,11 +1052,11 @@ struct Loop
         // the first-order section realizes a stable allpass for that delay.
         if (firstOrder)
         {
-            thiranA1 = (1.0 - fraction) / (1.0 + fraction);
+            thiranA1 = protocodus::dsp::filters::Thiran1Coefficient(fraction);
             thiranA2 = 0.0;
         }
         else
-            thiranCoefficients(fraction, thiranA1, thiranA2);
+            protocodus::dsp::filters::Thiran2Coefficients(fraction, thiranA1, thiranA2);
     }
 
 #if defined(__clang__) || defined(__GNUC__)
@@ -1288,17 +1078,19 @@ struct Loop
             return;
         }
         const int write = a.write;
-        const Double2 x {
+        const Double2 x = Double2::Of(
             static_cast<double>(a.line[static_cast<std::size_t>((write - a.whole) & (delayCapacity - 1))]),
             static_cast<double>(b.line[static_cast<std::size_t>((write - b.whole) & (delayCapacity - 1))])
-        };
-        const Double2 a1 { a.thiranA1, b.thiranA1 };
-        const Double2 a2 { a.thiranA2, b.thiranA2 };
-        const Double2 tx1 { a.tx1, b.tx1 };
-        const Double2 tx2 { a.tx2, b.tx2 };
-        const Double2 ty1 { a.ty1, b.ty1 };
-        const Double2 ty2 { a.ty2, b.ty2 };
-        Double2 y = a2 * x + a1 * tx1 + tx2 - a1 * ty1 - a2 * ty2;
+        );
+        const Double2 a1 = Double2::Of(a.thiranA1, b.thiranA1);
+        const Double2 a2 = Double2::Of(a.thiranA2, b.thiranA2);
+        const Double2 tx1 = Double2::Of(a.tx1, b.tx1);
+        const Double2 tx2 = Double2::Of(a.tx2, b.tx2);
+        const Double2 ty1 = Double2::Of(a.ty1, b.ty1);
+        const Double2 ty2 = Double2::Of(a.ty2, b.ty2);
+        Double2 y = dspMath::MulSub(
+            dspMath::MulSub(dspMath::MulAdd(a1 * tx1, a2, x) + tx2, a1, ty1),
+            a2, ty2);
         a.tx2 = tx1[0];
         b.tx2 = tx1[1];
         a.tx1 = x[0];
@@ -1309,13 +1101,13 @@ struct Loop
         b.ty1 = y[1];
 
         const int stages = a.dispersionStages;
-        const Double2 disp { a.dispersion, a.dispersion };
+        const Double2 disp = Double2::Splat(a.dispersion);
         for (int stage = 0; stage < stages; ++stage)
         {
             const auto s = static_cast<std::size_t>(stage);
-            const Double2 st { a.dispersionState[s], b.dispersionState[s] };
-            const Double2 out = disp * y + st;
-            const Double2 nextSt = y - disp * out;
+            const Double2 st = Double2::Of(a.dispersionState[s], b.dispersionState[s]);
+            const Double2 out = dspMath::MulAdd(st, disp, y);
+            const Double2 nextSt = dspMath::MulSub(y, disp, out);
             a.dispersionState[s] = nextSt[0];
             b.dispersionState[s] = nextSt[1];
             y = out;
@@ -1324,26 +1116,26 @@ struct Loop
         for (int k = 0; k < pairs; ++k)
         {
             const auto idx = static_cast<std::size_t>(k);
-            const Double2 c1 { a.pair[idx][0], a.pair[idx][0] };
-            const Double2 c2 { a.pair[idx][1], a.pair[idx][1] };
-            const Double2 st0 { a.pairState[idx][0], b.pairState[idx][0] };
-            const Double2 st1 { a.pairState[idx][1], b.pairState[idx][1] };
-            const Double2 out = c2 * y + st0;
-            const Double2 next0 = c1 * (y - out) + st1;
-            const Double2 next1 = y - c2 * out;
+            const Double2 c1 = Double2::Splat(a.pair[idx][0]);
+            const Double2 c2 = Double2::Splat(a.pair[idx][1]);
+            const Double2 st0 = Double2::Of(a.pairState[idx][0], b.pairState[idx][0]);
+            const Double2 st1 = Double2::Of(a.pairState[idx][1], b.pairState[idx][1]);
+            const Double2 out = dspMath::MulAdd(st0, c2, y);
+            const Double2 next0 = dspMath::MulAdd(st1, c1, y - out);
+            const Double2 next1 = dspMath::MulSub(y, c2, out);
             a.pairState[idx][0] = next0[0];
             b.pairState[idx][0] = next0[1];
             a.pairState[idx][1] = next1[0];
             b.pairState[idx][1] = next1[1];
             y = out;
         }
-        y = UnitDcSection::processPair(a.constantLoss, b.constantLoss, y);
-        y = UnitDcSection::processPair(a.bendingLoss, b.bendingLoss, y);
+        y = processUnitDcPair(a.constantLoss, b.constantLoss, y);
+        y = processUnitDcPair(a.bendingLoss, b.bendingLoss, y);
         if (a.muteCoefficient != 0.0)
         {
-            const Double2 mc { a.muteCoefficient, a.muteCoefficient };
-            const Double2 ms { a.muteState, b.muteState };
-            y = y + mc * (ms - y);
+            const Double2 mc = Double2::Splat(a.muteCoefficient);
+            const Double2 ms = Double2::Of(a.muteState, b.muteState);
+            y = dspMath::MulAdd(y, mc, ms - y);
             a.muteState = y[0];
             b.muteState = y[1];
         }
@@ -1360,24 +1152,24 @@ struct Loop
             a.damping = b.damping = damping;
             a.dampingStep = b.dampingStep = step;
         }
-        Double2 arriving { 0.0, 0.0 };
+        Double2 arriving = Double2::Splat(0.0);
         if (a.pendingAhead > 0)
         {
             --a.pendingAhead;
             float& slot = a.pending[static_cast<std::size_t>(write)];
-            arriving[0] = static_cast<double>(slot);
+            arriving.v[0] = static_cast<double>(slot);
             slot = 0.0f;
         }
         if (b.pendingAhead > 0)
         {
             --b.pendingAhead;
             float& slot = b.pending[static_cast<std::size_t>(write)];
-            arriving[1] = static_cast<double>(slot);
+            arriving.v[1] = static_cast<double>(slot);
             slot = 0.0f;
         }
-        const Double2 g { a.gain, a.gain };
-        const Double2 d { a.damping, a.damping };
-        y = (y * g) * d + arriving;
+        const Double2 g = Double2::Splat(a.gain);
+        const Double2 d = Double2::Splat(a.damping);
+        y = dspMath::MulAdd(arriving, y * g, d);
         a.last = outA = y[0];
         b.last = outB = y[1];
     }
@@ -1407,8 +1199,8 @@ struct Loop
             state[1] = y - c2 * out;
             y = out;
         }
-        y = constantLoss.process(y);
-        y = bendingLoss.process(y);
+        y = constantLoss.Process(y);
+        y = bendingLoss.Process(y);
         if (muteCoefficient != 0.0)
             y = muteState = y + muteCoefficient * (muteState - y);
         if (dampingStep != 0.0)
@@ -1478,8 +1270,8 @@ struct Loop
         dispersionCents = design.dispersionCents;
         constantDesign = design.constantDesign;
         bendingDesign = design.bendingDesign;
-        constantLoss.design(constantDesign);
-        bendingLoss.design(bendingDesign);
+        constantLoss.Design(constantDesign);
+        bendingLoss.Design(bendingDesign);
         restLineDelay = design.restLineDelay;
         loopDelay = design.loopDelay;
         lagCycles = design.lagCycles;
@@ -1594,10 +1386,10 @@ struct PhaseNetwork
 #endif
         for (std::size_t i = 0; i < sections; ++i)
         {
-            const Double2 ci { c[i], c[i] };
-            const Double2 s = *reinterpret_cast<const Double2*>(state[i].data());
+            const Double2 ci = Double2::Splat(c[i]);
+            const Double2 s = Double2::Load(state[i].data());
             const Double2 y = ci * x + s;
-            *reinterpret_cast<Double2*>(state[i].data()) = x - ci * y;
+            (x - ci * y).Store(state[i].data());
             x = y;
         }
         return x;
@@ -1623,10 +1415,10 @@ struct PhaseNetwork
 // pullOnBarFma's (lo + hi) pair reduction across platforms.
 ACUKOTO_FORCE_INLINE double reduceFloat8Pairwise(const Float4& lo, const Float4& hi) noexcept
 {
-    const Double2 s01 = Double2 { static_cast<double>(lo[0]), static_cast<double>(lo[1]) }
-                      + Double2 { static_cast<double>(hi[0]), static_cast<double>(hi[1]) };
-    const Double2 s23 = Double2 { static_cast<double>(lo[2]), static_cast<double>(lo[3]) }
-                      + Double2 { static_cast<double>(hi[2]), static_cast<double>(hi[3]) };
+    const Double2 s01 = Double2::Of(static_cast<double>(lo[0]), static_cast<double>(lo[1]))
+                      + Double2::Of(static_cast<double>(hi[0]), static_cast<double>(hi[1]));
+    const Double2 s23 = Double2::Of(static_cast<double>(lo[2]), static_cast<double>(lo[3]))
+                      + Double2::Of(static_cast<double>(hi[2]), static_cast<double>(hi[3]));
     return (s01[0] + s01[1]) + (s23[0] + s23[1]);
 }
 #endif
@@ -1638,26 +1430,26 @@ ACUKOTO_FORCE_INLINE double reduceFloat8Pairwise(const Float4& lo, const Float4&
     const float* weightA, const float* weightB, const double* y, int count, double& outA, double& outB) noexcept
 {
 #if defined(__clang__) || defined(__GNUC__)
-    Double2 a0 {}, a1 {}, a2 {}, a3 {};
-    Double2 b0 {}, b1 {}, b2 {}, b3 {};
+    Double2 a0 = Double2::Splat(0.0), a1 = Double2::Splat(0.0), a2 = Double2::Splat(0.0), a3 = Double2::Splat(0.0);
+    Double2 b0 = Double2::Splat(0.0), b1 = Double2::Splat(0.0), b2 = Double2::Splat(0.0), b3 = Double2::Splat(0.0);
     for (int group = 0; group < count; group += ModeBank::lanes)
     {
-        const Double2 y0 = *reinterpret_cast<const Double2*>(y + group);
-        const Double2 y1 = *reinterpret_cast<const Double2*>(y + group + 2);
-        const Double2 y2 = *reinterpret_cast<const Double2*>(y + group + 4);
-        const Double2 y3 = *reinterpret_cast<const Double2*>(y + group + 6);
+        const Double2 y0 = Double2::Load(y + group);
+        const Double2 y1 = Double2::Load(y + group + 2);
+        const Double2 y2 = Double2::Load(y + group + 4);
+        const Double2 y3 = Double2::Load(y + group + 6);
         const Float4 wa0 = *reinterpret_cast<const Float4*>(weightA + group);
         const Float4 wa1 = *reinterpret_cast<const Float4*>(weightA + group + 4);
         const Float4 wb0 = *reinterpret_cast<const Float4*>(weightB + group);
         const Float4 wb1 = *reinterpret_cast<const Float4*>(weightB + group + 4);
-        a0 += Double2 { static_cast<double>(wa0[0]), static_cast<double>(wa0[1]) } * y0;
-        a1 += Double2 { static_cast<double>(wa0[2]), static_cast<double>(wa0[3]) } * y1;
-        a2 += Double2 { static_cast<double>(wa1[0]), static_cast<double>(wa1[1]) } * y2;
-        a3 += Double2 { static_cast<double>(wa1[2]), static_cast<double>(wa1[3]) } * y3;
-        b0 += Double2 { static_cast<double>(wb0[0]), static_cast<double>(wb0[1]) } * y0;
-        b1 += Double2 { static_cast<double>(wb0[2]), static_cast<double>(wb0[3]) } * y1;
-        b2 += Double2 { static_cast<double>(wb1[0]), static_cast<double>(wb1[1]) } * y2;
-        b3 += Double2 { static_cast<double>(wb1[2]), static_cast<double>(wb1[3]) } * y3;
+        a0 += Double2::Of(static_cast<double>(wa0[0]), static_cast<double>(wa0[1])) * y0;
+        a1 += Double2::Of(static_cast<double>(wa0[2]), static_cast<double>(wa0[3])) * y1;
+        a2 += Double2::Of(static_cast<double>(wa1[0]), static_cast<double>(wa1[1])) * y2;
+        a3 += Double2::Of(static_cast<double>(wa1[2]), static_cast<double>(wa1[3])) * y3;
+        b0 += Double2::Of(static_cast<double>(wb0[0]), static_cast<double>(wb0[1])) * y0;
+        b1 += Double2::Of(static_cast<double>(wb0[2]), static_cast<double>(wb0[3])) * y1;
+        b2 += Double2::Of(static_cast<double>(wb1[0]), static_cast<double>(wb1[1])) * y2;
+        b3 += Double2::Of(static_cast<double>(wb1[2]), static_cast<double>(wb1[3])) * y3;
     }
     const Double2 sa = (a0 + a2) + (a1 + a3);
     const Double2 sb = (b0 + b2) + (b1 + b3);
@@ -1681,10 +1473,10 @@ ACUKOTO_FORCE_INLINE double reduceFloat8Pairwise(const Float4& lo, const Float4&
     double& left, double& right, double& leftQuadrature, double& rightQuadrature) noexcept
 {
 #if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
-    Double2 l0 {}, l1 {}, l2 {}, l3 {};
-    Double2 r0 {}, r1 {}, r2 {}, r3 {};
-    Double2 lq0 {}, lq1 {}, lq2 {}, lq3 {};
-    Double2 rq0 {}, rq1 {}, rq2 {}, rq3 {};
+    Double2 l0 = Double2::Splat(0.0), l1 = Double2::Splat(0.0), l2 = Double2::Splat(0.0), l3 = Double2::Splat(0.0);
+    Double2 r0 = Double2::Splat(0.0), r1 = Double2::Splat(0.0), r2 = Double2::Splat(0.0), r3 = Double2::Splat(0.0);
+    Double2 lq0 = Double2::Splat(0.0), lq1 = Double2::Splat(0.0), lq2 = Double2::Splat(0.0), lq3 = Double2::Splat(0.0);
+    Double2 rq0 = Double2::Splat(0.0), rq1 = Double2::Splat(0.0), rq2 = Double2::Splat(0.0), rq3 = Double2::Splat(0.0);
     const double* y = bank.y.data();
     const float* wL = bank.left.data();
     const float* wR = bank.right.data();
@@ -1693,10 +1485,10 @@ ACUKOTO_FORCE_INLINE double reduceFloat8Pairwise(const Float4& lo, const Float4&
     const int count = bank.count;
     for (int group = 0; group < count; group += ModeBank::lanes)
     {
-        const Double2 y0 = *reinterpret_cast<const Double2*>(y + group);
-        const Double2 y1 = *reinterpret_cast<const Double2*>(y + group + 2);
-        const Double2 y2 = *reinterpret_cast<const Double2*>(y + group + 4);
-        const Double2 y3 = *reinterpret_cast<const Double2*>(y + group + 6);
+        const Double2 y0 = Double2::Load(y + group);
+        const Double2 y1 = Double2::Load(y + group + 2);
+        const Double2 y2 = Double2::Load(y + group + 4);
+        const Double2 y3 = Double2::Load(y + group + 6);
         const Float4 wl0 = *reinterpret_cast<const Float4*>(wL + group);
         const Float4 wl1 = *reinterpret_cast<const Float4*>(wL + group + 4);
         const Float4 wr0 = *reinterpret_cast<const Float4*>(wR + group);
@@ -1705,22 +1497,22 @@ ACUKOTO_FORCE_INLINE double reduceFloat8Pairwise(const Float4& lo, const Float4&
         const Float4 wlq1 = *reinterpret_cast<const Float4*>(wLQ + group + 4);
         const Float4 wrq0 = *reinterpret_cast<const Float4*>(wRQ + group);
         const Float4 wrq1 = *reinterpret_cast<const Float4*>(wRQ + group + 4);
-        l0 += Double2 { static_cast<double>(wl0[0]), static_cast<double>(wl0[1]) } * y0;
-        l1 += Double2 { static_cast<double>(wl0[2]), static_cast<double>(wl0[3]) } * y1;
-        l2 += Double2 { static_cast<double>(wl1[0]), static_cast<double>(wl1[1]) } * y2;
-        l3 += Double2 { static_cast<double>(wl1[2]), static_cast<double>(wl1[3]) } * y3;
-        r0 += Double2 { static_cast<double>(wr0[0]), static_cast<double>(wr0[1]) } * y0;
-        r1 += Double2 { static_cast<double>(wr0[2]), static_cast<double>(wr0[3]) } * y1;
-        r2 += Double2 { static_cast<double>(wr1[0]), static_cast<double>(wr1[1]) } * y2;
-        r3 += Double2 { static_cast<double>(wr1[2]), static_cast<double>(wr1[3]) } * y3;
-        lq0 += Double2 { static_cast<double>(wlq0[0]), static_cast<double>(wlq0[1]) } * y0;
-        lq1 += Double2 { static_cast<double>(wlq0[2]), static_cast<double>(wlq0[3]) } * y1;
-        lq2 += Double2 { static_cast<double>(wlq1[0]), static_cast<double>(wlq1[1]) } * y2;
-        lq3 += Double2 { static_cast<double>(wlq1[2]), static_cast<double>(wlq1[3]) } * y3;
-        rq0 += Double2 { static_cast<double>(wrq0[0]), static_cast<double>(wrq0[1]) } * y0;
-        rq1 += Double2 { static_cast<double>(wrq0[2]), static_cast<double>(wrq0[3]) } * y1;
-        rq2 += Double2 { static_cast<double>(wrq1[0]), static_cast<double>(wrq1[1]) } * y2;
-        rq3 += Double2 { static_cast<double>(wrq1[2]), static_cast<double>(wrq1[3]) } * y3;
+        l0 += Double2::Of(static_cast<double>(wl0[0]), static_cast<double>(wl0[1])) * y0;
+        l1 += Double2::Of(static_cast<double>(wl0[2]), static_cast<double>(wl0[3])) * y1;
+        l2 += Double2::Of(static_cast<double>(wl1[0]), static_cast<double>(wl1[1])) * y2;
+        l3 += Double2::Of(static_cast<double>(wl1[2]), static_cast<double>(wl1[3])) * y3;
+        r0 += Double2::Of(static_cast<double>(wr0[0]), static_cast<double>(wr0[1])) * y0;
+        r1 += Double2::Of(static_cast<double>(wr0[2]), static_cast<double>(wr0[3])) * y1;
+        r2 += Double2::Of(static_cast<double>(wr1[0]), static_cast<double>(wr1[1])) * y2;
+        r3 += Double2::Of(static_cast<double>(wr1[2]), static_cast<double>(wr1[3])) * y3;
+        lq0 += Double2::Of(static_cast<double>(wlq0[0]), static_cast<double>(wlq0[1])) * y0;
+        lq1 += Double2::Of(static_cast<double>(wlq0[2]), static_cast<double>(wlq0[3])) * y1;
+        lq2 += Double2::Of(static_cast<double>(wlq1[0]), static_cast<double>(wlq1[1])) * y2;
+        lq3 += Double2::Of(static_cast<double>(wlq1[2]), static_cast<double>(wlq1[3])) * y3;
+        rq0 += Double2::Of(static_cast<double>(wrq0[0]), static_cast<double>(wrq0[1])) * y0;
+        rq1 += Double2::Of(static_cast<double>(wrq0[2]), static_cast<double>(wrq0[3])) * y1;
+        rq2 += Double2::Of(static_cast<double>(wrq1[0]), static_cast<double>(wrq1[1])) * y2;
+        rq3 += Double2::Of(static_cast<double>(wrq1[2]), static_cast<double>(wrq1[3])) * y3;
     }
     const Double2 sl = (l0 + l2) + (l1 + l3);
     const Double2 sr = (r0 + r2) + (r1 + r3);
@@ -1898,10 +1690,10 @@ void runModes(ModeBank& bank, const BarVector& force, StrikeDrive& strike, doubl
     float* pullState = bank.pullState.data();
     double* y = bank.y.data();
 #if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
-    Double2 l0 {}, l1 {}, l2 {}, l3 {};
-    Double2 r0 {}, r1 {}, r2 {}, r3 {};
-    Double2 lq0 {}, lq1 {}, lq2 {}, lq3 {};
-    Double2 rq0 {}, rq1 {}, rq2 {}, rq3 {};
+    Double2 l0 = Double2::Splat(0.0), l1 = Double2::Splat(0.0), l2 = Double2::Splat(0.0), l3 = Double2::Splat(0.0);
+    Double2 r0 = Double2::Splat(0.0), r1 = Double2::Splat(0.0), r2 = Double2::Splat(0.0), r3 = Double2::Splat(0.0);
+    Double2 lq0 = Double2::Splat(0.0), lq1 = Double2::Splat(0.0), lq2 = Double2::Splat(0.0), lq3 = Double2::Splat(0.0);
+    Double2 rq0 = Double2::Splat(0.0), rq1 = Double2::Splat(0.0), rq2 = Double2::Splat(0.0), rq3 = Double2::Splat(0.0);
     const float* wL = bank.left.data();
     const float* wR = bank.right.data();
     const float* wLQ = bank.leftQuadrature.data();
@@ -1915,24 +1707,22 @@ void runModes(ModeBank& bank, const BarVector& force, StrikeDrive& strike, doubl
                                Double2& lqa, Double2& lqb, Double2& rqa, Double2& rqb) __attribute__((always_inline)) noexcept
     {
         const Float4 d4 = *reinterpret_cast<const Float4*>(drive + k);
-        const Double2 d0 { static_cast<double>(d4[0]), static_cast<double>(d4[1]) };
-        const Double2 d1 { static_cast<double>(d4[2]), static_cast<double>(d4[3]) };
-        const Double2 x0 = *reinterpret_cast<const Double2*>(b0 + k) * d0;
-        const Double2 x1 = *reinterpret_cast<const Double2*>(b0 + k + 2) * d1;
-        const Double2 v0 = x0 + *reinterpret_cast<const Double2*>(s1 + k);
-        const Double2 v1 = x1 + *reinterpret_cast<const Double2*>(s1 + k + 2);
-        const Double2 n0 = *reinterpret_cast<const Double2*>(s2 + k)
-                         - *reinterpret_cast<const Double2*>(a1 + k) * v0;
-        const Double2 n1 = *reinterpret_cast<const Double2*>(s2 + k + 2)
-                         - *reinterpret_cast<const Double2*>(a1 + k + 2) * v1;
-        *reinterpret_cast<Double2*>(s2 + k) = -x0 - *reinterpret_cast<const Double2*>(a2 + k) * v0;
-        *reinterpret_cast<Double2*>(s2 + k + 2) = -x1 - *reinterpret_cast<const Double2*>(a2 + k + 2) * v1;
-        *reinterpret_cast<Double2*>(s1 + k) = n0;
-        *reinterpret_cast<Double2*>(s1 + k + 2) = n1;
+        const Double2 d0 = Double2::Of(static_cast<double>(d4[0]), static_cast<double>(d4[1]));
+        const Double2 d1 = Double2::Of(static_cast<double>(d4[2]), static_cast<double>(d4[3]));
+        const Double2 x0 = Double2::Load(b0 + k) * d0;
+        const Double2 x1 = Double2::Load(b0 + k + 2) * d1;
+        const Double2 v0 = x0 + Double2::Load(s1 + k);
+        const Double2 v1 = x1 + Double2::Load(s1 + k + 2);
+        const Double2 n0 = Double2::Load(s2 + k) - Double2::Load(a1 + k) * v0;
+        const Double2 n1 = Double2::Load(s2 + k + 2) - Double2::Load(a1 + k + 2) * v1;
+        (-x0 - Double2::Load(a2 + k) * v0).Store(s2 + k);
+        (-x1 - Double2::Load(a2 + k + 2) * v1).Store(s2 + k + 2);
+        n0.Store(s1 + k);
+        n1.Store(s1 + k + 2);
         if (needY)
         {
-            *reinterpret_cast<Double2*>(y + k) = v0;
-            *reinterpret_cast<Double2*>(y + k + 2) = v1;
+            v0.Store(y + k);
+            v1.Store(y + k + 2);
         }
         *reinterpret_cast<Float4*>(pullState + k) = Float4 {
             static_cast<float>(n0[0]), static_cast<float>(n0[1]),
@@ -1942,14 +1732,14 @@ void runModes(ModeBank& bank, const BarVector& force, StrikeDrive& strike, doubl
         const Float4 wr = *reinterpret_cast<const Float4*>(wR + k);
         const Float4 wlq = *reinterpret_cast<const Float4*>(wLQ + k);
         const Float4 wrq = *reinterpret_cast<const Float4*>(wRQ + k);
-        la += Double2 { static_cast<double>(wl[0]), static_cast<double>(wl[1]) } * v0;
-        lb += Double2 { static_cast<double>(wl[2]), static_cast<double>(wl[3]) } * v1;
-        ra += Double2 { static_cast<double>(wr[0]), static_cast<double>(wr[1]) } * v0;
-        rb += Double2 { static_cast<double>(wr[2]), static_cast<double>(wr[3]) } * v1;
-        lqa += Double2 { static_cast<double>(wlq[0]), static_cast<double>(wlq[1]) } * v0;
-        lqb += Double2 { static_cast<double>(wlq[2]), static_cast<double>(wlq[3]) } * v1;
-        rqa += Double2 { static_cast<double>(wrq[0]), static_cast<double>(wrq[1]) } * v0;
-        rqb += Double2 { static_cast<double>(wrq[2]), static_cast<double>(wrq[3]) } * v1;
+        la += Double2::Of(static_cast<double>(wl[0]), static_cast<double>(wl[1])) * v0;
+        lb += Double2::Of(static_cast<double>(wl[2]), static_cast<double>(wl[3])) * v1;
+        ra += Double2::Of(static_cast<double>(wr[0]), static_cast<double>(wr[1])) * v0;
+        rb += Double2::Of(static_cast<double>(wr[2]), static_cast<double>(wr[3])) * v1;
+        lqa += Double2::Of(static_cast<double>(wlq[0]), static_cast<double>(wlq[1])) * v0;
+        lqb += Double2::Of(static_cast<double>(wlq[2]), static_cast<double>(wlq[3])) * v1;
+        rqa += Double2::Of(static_cast<double>(wrq[0]), static_cast<double>(wrq[1])) * v0;
+        rqb += Double2::Of(static_cast<double>(wrq[2]), static_cast<double>(wrq[3])) * v1;
     };
     for (int group = 0; group < count; group += ModeBank::lanes)
     {
@@ -1968,22 +1758,20 @@ void runModes(ModeBank& bank, const BarVector& force, StrikeDrive& strike, doubl
     for (int k = 0; k < count; k += 4)
     {
         const Float4 d4 = *reinterpret_cast<const Float4*>(drive + k);
-        const Double2 d0 { static_cast<double>(d4[0]), static_cast<double>(d4[1]) };
-        const Double2 d1 { static_cast<double>(d4[2]), static_cast<double>(d4[3]) };
-        const Double2 x0 = *reinterpret_cast<const Double2*>(b0 + k) * d0;
-        const Double2 x1 = *reinterpret_cast<const Double2*>(b0 + k + 2) * d1;
-        const Double2 v0 = x0 + *reinterpret_cast<const Double2*>(s1 + k);
-        const Double2 v1 = x1 + *reinterpret_cast<const Double2*>(s1 + k + 2);
-        const Double2 n0 = *reinterpret_cast<const Double2*>(s2 + k)
-                         - *reinterpret_cast<const Double2*>(a1 + k) * v0;
-        const Double2 n1 = *reinterpret_cast<const Double2*>(s2 + k + 2)
-                         - *reinterpret_cast<const Double2*>(a1 + k + 2) * v1;
-        *reinterpret_cast<Double2*>(s2 + k) = -x0 - *reinterpret_cast<const Double2*>(a2 + k) * v0;
-        *reinterpret_cast<Double2*>(s2 + k + 2) = -x1 - *reinterpret_cast<const Double2*>(a2 + k + 2) * v1;
-        *reinterpret_cast<Double2*>(s1 + k) = n0;
-        *reinterpret_cast<Double2*>(s1 + k + 2) = n1;
-        *reinterpret_cast<Double2*>(y + k) = v0;
-        *reinterpret_cast<Double2*>(y + k + 2) = v1;
+        const Double2 d0 = Double2::Of(static_cast<double>(d4[0]), static_cast<double>(d4[1]));
+        const Double2 d1 = Double2::Of(static_cast<double>(d4[2]), static_cast<double>(d4[3]));
+        const Double2 x0 = Double2::Load(b0 + k) * d0;
+        const Double2 x1 = Double2::Load(b0 + k + 2) * d1;
+        const Double2 v0 = x0 + Double2::Load(s1 + k);
+        const Double2 v1 = x1 + Double2::Load(s1 + k + 2);
+        const Double2 n0 = Double2::Load(s2 + k) - Double2::Load(a1 + k) * v0;
+        const Double2 n1 = Double2::Load(s2 + k + 2) - Double2::Load(a1 + k + 2) * v1;
+        (-x0 - Double2::Load(a2 + k) * v0).Store(s2 + k);
+        (-x1 - Double2::Load(a2 + k + 2) * v1).Store(s2 + k + 2);
+        n0.Store(s1 + k);
+        n1.Store(s1 + k + 2);
+        v0.Store(y + k);
+        v1.Store(y + k + 2);
         *reinterpret_cast<Float4*>(pullState + k) = Float4 {
             static_cast<float>(n0[0]), static_cast<float>(n0[1]),
             static_cast<float>(n1[0]), static_cast<float>(n1[1])
@@ -2409,20 +2197,20 @@ struct BarMatrix
         Double2 r[barCoordinates / 2] {};
         for (std::size_t j = 0; j < barCoordinates; ++j)
         {
-            const Double2 vj { v[j], v[j] };
-            const Double2* row = reinterpret_cast<const Double2*>(m[j].data());
+            const Double2 vj = Double2::Splat(v[j]);
+            const double* row = m[j].data();
 #if defined(__clang__)
 #pragma unroll
 #endif
             for (std::size_t i = 0; i < barCoordinates / 2; ++i)
-                r[i] += row[i] * vj;
+                r[i] += Double2::Load(row + 2 * i) * vj;
         }
         BarVector out;
 #if defined(__clang__)
 #pragma unroll
 #endif
         for (std::size_t i = 0; i < barCoordinates / 2; ++i)
-            *reinterpret_cast<Double2*>(out.data() + 2 * i) = r[i];
+            r[i].Store(out.data() + 2 * i);
         return out;
 #else
         BarVector r {};
@@ -2450,14 +2238,14 @@ __attribute__((target("avx2,no-fma"))) BarVector transposeApplyAvx(const BarMatr
     static_assert(barCoordinates % 4 == 2, "the last two outputs take one Double2");
     constexpr std::size_t wide = barCoordinates / 4;
     V r[wide] {};
-    Double2 last {};
+    Double2 last = Double2::Splat(0.0);
     for (std::size_t j = 0; j < barCoordinates; ++j)
     {
         const double* row = matrix.m[j].data();
         const V vj { v[j], v[j], v[j], v[j] };
         for (std::size_t i = 0; i < wide; ++i)
             r[i] += *reinterpret_cast<const V*>(row + 4 * i) * vj;
-        last += *reinterpret_cast<const Double2*>(row + 4 * wide) * Double2 { v[j], v[j] };
+        last += Double2::Load(row + 4 * wide) * Double2::Splat(v[j]);
     }
     BarVector out;
     dspMath::MemCopy(out.data(), r, sizeof(r));
@@ -2472,14 +2260,14 @@ __attribute__((target("avx2,fma"))) BarVector transposeApplyFma(const BarMatrix&
     typedef double V __attribute__((vector_size(32), aligned(8), may_alias));
     constexpr std::size_t wide = barCoordinates / 4;
     V r[wide] {};
-    Double2 last {};
+    Double2 last = Double2::Splat(0.0);
     for (std::size_t j = 0; j < barCoordinates; ++j)
     {
         const double* row = matrix.m[j].data();
         const V vj { v[j], v[j], v[j], v[j] };
         for (std::size_t i = 0; i < wide; ++i)
             r[i] = __builtin_ia32_vfmaddpd256(*reinterpret_cast<const V*>(row + 4 * i), vj, r[i]);
-        last = __builtin_ia32_vfmaddpd(*reinterpret_cast<const Double2*>(row + 4 * wide), Double2 { v[j], v[j] }, last);
+        last = Double2 { __builtin_ia32_vfmaddpd(Double2::Load(row + 4 * wide).v, Double2::Splat(v[j]).v, last.v) };
     }
     BarVector out;
     dspMath::MemCopy(out.data(), r, sizeof(r));
@@ -4753,7 +4541,8 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
             // loop's gain; the section takes its rise above it.
             const double viscousDecay = material.viscousLoss * 4.0 * pi * pi * frequency * frequency;
             const LossSectionDesign constantDesign
-                = constantLossSection(constantLoss, airRoot, material.viscousLoss, inharmonicity, frequency, fs);
+                = protocodus::dsp::filters::DesignConstantLoss(
+                    constantLoss, airRoot, inharmonicity, frequency, fs, material.viscousLoss);
             const LossSectionDesign bendingDesign = bendingLossSection(bendingLoss, inharmonicity, frequency, fs);
             // The sections are fitted from the second partial up and only
             // reach the fundamental by extrapolation: on the strings from
@@ -4964,11 +4753,11 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
                 const int whole = wholeFor(lineDelay);
                 const double fraction = lineDelay - whole;
                 double t1 = 0.0, t2 = 0.0;
-                const int order = lineDelay <= 2.0 ? 1 : 2;
+                const int order = lineDelay <= firstOrderDelayCutoff ? 1 : 2;
                 if (order == 1)
-                    t1 = (1.0 - fraction) / (1.0 + fraction);
+                    t1 = protocodus::dsp::filters::Thiran1Coefficient(fraction);
                 else
-                    thiranCoefficients(fraction, t1, t2);
+                    protocodus::dsp::filters::Thiran2Coefficients(fraction, t1, t2);
                 return omega * whole + allpassLag(order, t1, t2, omega) + loop.filterLag(omega) - lead;
             };
             const double omega0 = 2.0 * pi * f0 / fs;
@@ -6568,7 +6357,8 @@ ACUKOTO_NOINLINE void AcukotoEngine::runControlTick() noexcept
         // The left hand's press glides to its target.
         if (voice.pressElapsed < voice.pressPeriods)
         {
-            const double share = leastJerk(static_cast<double>(++voice.pressElapsed) / voice.pressPeriods);
+            const double share = protocodus::dsp::control::QuinticStep(
+                static_cast<double>(++voice.pressElapsed) / voice.pressPeriods);
             voice.pressRatio = voice.pressFrom * dspMath::Pow(voice.pressTarget / voice.pressFrom, share);
         }
         else
@@ -6815,9 +6605,9 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
         // join before it, 90 degrees on (PhaseNetwork).
 #if defined(__clang__) || defined(__GNUC__)
         const Double2 vol = PhaseNetwork::runStereo(s.phase.inPhase, s.phaseState[0],
-                                                    Double2 { radiatedLeft, radiatedRight })
+                                                    Double2::Of(radiatedLeft, radiatedRight))
                           + PhaseNetwork::runStereo(s.phase.quadrature, s.phaseState[1],
-                                                    Double2 { quadratureLeft, quadratureRight });
+                                                    Double2::Of(quadratureLeft, quadratureRight));
         const double volumeLeft = vol[0];
         const double volumeRight = vol[1];
 #else

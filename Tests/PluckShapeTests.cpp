@@ -1,4 +1,6 @@
 #include "DSP/PluckShape.h"
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
 
 #include <algorithm>
 #include <array>
@@ -81,10 +83,23 @@ int main()
                 }
             }
     // Far from the contact the shape takes G's asymptote instead of erfc and
-    // exp (PluckShape::primitive). The full expression, written out here,
-    // must give the same number to the bit at every cell boundary a pluck
-    // asks for, straight and reflected, on both sides of the contact.
+    // exp (PluckShape::primitive). The full FastMath expression, written out
+    // here, must give the same number to the bit at every cell boundary a
+    // pluck asks for, and stay within 1e-13 * length of std::erfc/std::exp.
     const auto full = [] (double length, double point, double width, double x)
+    {
+        namespace math = protocodus::dsp::math;
+        const auto cdf = [] (double u) { return 0.5 * math::Erfc(-u / math::kSqrt2); };
+        const auto primitive = [&] (double at)
+        {
+            const double u = (at - point) / width;
+            return width * (u * cdf(u) + math::Exp(-0.5 * u * u) / math::Sqrt(2.0 * pi));
+        };
+        const double atLeft = primitive(0.0), atRight = primitive(length);
+        const double share = cdf((length - point) / width) - cdf(-point / width);
+        return x <= 0.0 || x >= length ? 0.0 : (atLeft + x * (atRight - atLeft) / length - primitive(x)) / share;
+    };
+    const auto fullStd = [] (double length, double point, double width, double x)
     {
         const auto cdf = [] (double u) { return 0.5 * std::erfc(-u / std::sqrt(2.0)); };
         const auto primitive = [&] (double at)
@@ -110,8 +125,11 @@ int main()
                     for (int k = 0; k <= static_cast<int>(period); ++k)
                         for (double x : { cell * k, 2.0 * length - cell * k })
                         {
-                            check(shape(x) == full(length, point, width, x),
+                            const double got = shape(x);
+                            check(got == full(length, point, width, x),
                                   "the far-field shape differs from the full expression", x);
+                            check(std::abs(got - fullStd(length, point, width, x)) <= length * 1.0e-13,
+                                  "FastMath pluck shape drifted from libm reference", x);
                             farCells += std::abs(x - point) >= 8.5 * width ? 1 : 0;
                         }
                 }

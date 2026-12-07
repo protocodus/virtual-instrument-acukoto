@@ -7,8 +7,6 @@
 #include "AcukotoEngine.h"
 #include "AcukotoKeyTouches.h"
 
-#include <cmath>
-
 namespace acukoto
 {
 

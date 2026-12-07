@@ -1,5 +1,4 @@
 #include "AcukotoPerformer.h"
-#include "ProtocodusDSP/Math/FastMath.h"
 
 #include <algorithm>
 #include <limits>
@@ -36,7 +35,7 @@ void Performer::prepare(double sampleRate, int oversampling)
     factor_ = 1;
     while (factor_ * 2 <= std::min(oversampling, maxOversampling) && sampleRate * factor_ * 2 <= maxEngineRate)
         factor_ *= 2;
-    decimator_.design(factor_);
+    decimator_.PrepareSymmetric(factor_, decimatorDelay);
     stage_.Prepare(sampleRate, protocodus::kVuGuard, protocodus::kTruePeakLimiter);
     stageSilence_ = stage_.DelaySamples() + 1;
     for (int index = 0; index < instrumentCount; ++index)
@@ -60,7 +59,7 @@ void Performer::reset() noexcept
 {
     for (auto& engine : engines_)
         engine->reset();
-    decimator_.clear();
+    decimator_.Reset();
     stage_.Reset();
     stageSilence_ = stage_.DelaySamples() + 1;
     fading_ = -1;
@@ -174,7 +173,7 @@ void Performer::process(float* left, float* right, int numSamples) noexcept
         return;
     }
     if (fading_ < 0 && engines_[static_cast<std::size_t>(active_)]->idle()
-        && silentPushes_ >= decimator_.length && stageResting())
+        && silentPushes_ >= decimator_.TotalTaps() && stageResting())
     {
         std::fill(left, left + numSamples, 0.0f);
         std::fill(right, right + numSamples, 0.0f);
@@ -192,9 +191,11 @@ void Performer::process(float* left, float* right, int numSamples) noexcept
             for (int k = 0; k < factor_; ++k)
             {
                 const auto idx = static_cast<std::size_t>(i * factor_ + k);
-                decimator_.push(fast_[0][idx], fast_[1][idx]);
+                decimator_.Push(protocodus::dsp::math::Double2::Of(fast_[0][idx], fast_[1][idx]));
             }
-            decimator_.output(left[done + i], right[done + i]);
+            const protocodus::dsp::math::Double2 out = decimator_.Output();
+            left[done + i] = static_cast<float>(out[0]);
+            right[done + i] = static_cast<float>(out[1]);
         }
         done += count;
     }
@@ -260,63 +261,6 @@ void Performer::render(float* left, float* right, int numSamples) noexcept
             fading_ = -1;
         }
     }
-}
-
-void Performer::Decimator::design(int factor) noexcept
-{
-    namespace math = protocodus::dsp::math;
-    length = factor > 1 ? 2 * decimatorDelay * factor + 1 : 1;
-    if (factor == 1)
-    {
-        taps[0] = 1.0;
-        clear();
-        return;
-    }
-    // Cut off at 90% of the host Nyquist; beta 10 keeps the stopband
-    // about 100 dB down.
-    constexpr double beta = 10.0;
-    const double cutoff = 0.45 / factor, middle = (length - 1) * 0.5;
-    double sum = 0.0;
-    for (int i = 0; i < length; ++i)
-    {
-        const double n = i - middle, r = n / middle;
-        const double sinc = n == 0.0 ? 2.0 * cutoff : math::Sin(math::kTwoPi * cutoff * n) / (math::kPi * n);
-        taps[static_cast<std::size_t>(i)] = sinc * math::BesselI0(beta * math::Sqrt(math::Max(0.0, 1.0 - r * r)));
-        sum += taps[static_cast<std::size_t>(i)];
-    }
-    for (int i = 0; i < length; ++i)
-        taps[static_cast<std::size_t>(i)] /= sum;
-    clear();
-}
-
-void Performer::Decimator::clear() noexcept
-{
-    history = {};
-    cursor = 0;
-}
-
-void Performer::Decimator::push(double left, double right) noexcept
-{
-    cursor = (cursor == 0 ? length : cursor) - 1;
-    const protocodus::dsp::math::Double2 frame = protocodus::dsp::math::Double2::Of(left, right);
-    frame.Store(history[static_cast<std::size_t>(cursor)].data());
-    frame.Store(history[static_cast<std::size_t>(cursor + length)].data());
-}
-
-// The two channels keep independent sums in the original tap order.
-// Parallelize channels, not taps: no reassociation of the FIR's recurrence.
-void Performer::Decimator::output(float& left, float& right) const noexcept
-{
-    const auto* window = history.data() + cursor;
-    auto sum = protocodus::dsp::math::Double2::Splat(0.0);
-    for (int i = 0; i < length; ++i)
-    {
-        const double tap = taps[static_cast<std::size_t>(i)];
-        sum += protocodus::dsp::math::Double2::Splat(tap)
-             * protocodus::dsp::math::Double2::Load(window[i].data());
-    }
-    left = static_cast<float>(sum[0]);
-    right = static_cast<float>(sum[1]);
 }
 
 } // namespace acukoto

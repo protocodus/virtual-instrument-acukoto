@@ -1,6 +1,7 @@
 #pragma once
 
-#include <cmath>
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
 
 namespace acukoto::detail
 {
@@ -46,7 +47,7 @@ private:
             return 1.0;
         if (u <= -farField)
             return 0.0;
-        return 0.5 * std::erfc(-u / std::sqrt(2.0));
+        return 0.5 * protocodus::dsp::math::Erfc(-u / protocodus::dsp::math::kSqrt2);
     }
     // Past 8.5 widths from the contact G is its asymptote: to the right the
     // Gaussian term is under a twentieth of u's last place and the erfc
@@ -64,7 +65,7 @@ private:
             return width_ * u;
         if (u <= -farField)
             return 0.0;
-        return width_ * (u * cdf(u) + std::exp(-0.5 * u * u) / std::sqrt(twoPi));
+        return width_ * (u * cdf(u) + protocodus::dsp::math::Exp(-0.5 * u * u) / protocodus::dsp::math::Sqrt(twoPi));
     }
     double displacement(double x) const noexcept
     {

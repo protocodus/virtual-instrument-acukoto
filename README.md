@@ -17,6 +17,8 @@ One demo per factory preset, one for each tuning: the opening of *Sakura sakura*
 
 ## Version history
 
+- **0.25.26** (source candidate) — Pinned `ProtocodusDSP` to v0.25.0 (`8fb96c4`) and migrated the remaining string-loop, smoothing, stereo-pair SIMD, decimation, and pluck-shape math onto the shared library while keeping `ModeBank`, `PhaseNetwork`, and Box-Muller `Random` local; delays up to `2.0001` samples now use the first-order allpass (was `2.0`) and paired loss sections flush denormal state to zero. Output moves by rounding only: the demos differ by at most one 24-bit step (~−125 dB), and `Acukoto.Levels` is unchanged.
+
 - **0.25.25** (source candidate) — Pinned `ProtocodusDSP` to v0.24.0 (`de0a955`) and replaced standard `<cmath>` / `<complex>` / `<cstring>` and local CPU feature detection with the shared libm-free math, complex arithmetic, and bending-loss helpers across the engine and Performer; output shifts by ULP rounding only (`Acukoto.Levels` within 0.01 dB).
 
 - **0.25.24** (source candidate) — The stereo room now uses ten directional image-source reflections and a diffuse tail shared with Acustra and Aculele. Its low end decays in 1.1 seconds and its 4 kHz band in 0.45 seconds. The first floor reflection reaches both microphones at 4.6 ms.
