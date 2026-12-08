@@ -515,15 +515,13 @@ bool fitSections(DispersionFit& fit, int pairs, int stages, double omega1, doubl
     return true;
 }
 
-// Two sections start near 1.25 and 2.5 kHz, 800 Hz wide (where a steel G3's
-// fit settles), and hold the steel lyre harp's strings within 2 cents. Where
-// a partial below 5 kHz still lands more than 2 cents from the law, a section
-// is added at 3 kHz, 800 Hz wide, and the fit resumes from where the last one
-// settled, up to four sections. At 48 kHz the gut lyre's D3 lands 25 cents
-// off with two, 11 with three and 4.2 with four, its E3 8.9 with two and 2.7
-// with three, the nylon G3 6.3 and 1.4. Fitted from scratch, a third section
-// settled at 0 Hz and left the D3 33 cents off. The design is kept only where
-// it beats the first-order one.
+// Two sections start near 1.25 and 2.5 kHz, 800 Hz wide, and fit a koto
+// string's partials below 5 kHz within 2 cents when two sections suffice.
+// Where a partial still lands more than 2 cents from the stiff-string law,
+// a section is added at 3 kHz, 800 Hz wide, and the Levenberg-Marquardt fit
+// resumes from where the last one settled, up to four sections (resuming
+// keeps the upper sections from collapsing toward 0 Hz). The refined design
+// is kept only where it beats the first-order one.
 DispersionDesign refineDispersion(const DispersionDesign& firstOrder, double fundamental,
                                   double inharmonicity, double sampleRate) noexcept
 {
@@ -643,12 +641,12 @@ DispersionDesign designDispersion(double fundamental, double inharmonicity, doub
     if (!refine)
         return chosen;
     DispersionDesign refined = refineDispersion(chosen, fundamental, inharmonicity, sampleRate);
-    // Four sections fit the gut D3 within 4.2 cents over eight stages but
-    // only 5.6 over seven, which the search above takes at 88.2, 176.4 and
-    // 192 kHz (its raised D#3 6.8 over six): where the sections still leave a
-    // partial more than 1.5 cents out, the fit is tried again over the most.
+    // Where the second-order sections over fewer than maxDispersionStages
+    // still leave a partial below 5 kHz more than 2 cents from the law
+    // (as can happen on low stretches at high sample rates), retry the fit
+    // over all maxDispersionStages first-order stages.
     const DispersionDesign& most = best[static_cast<std::size_t>(maxDispersionStages)];
-    if (refined.worstCents > 1.5 && chosen.stages < maxDispersionStages && most.worstCents < infinity)
+    if (refined.worstCents > 2.0 && chosen.stages < maxDispersionStages && most.worstCents < infinity)
     {
         const DispersionDesign retried = refineDispersion(most, fundamental, inharmonicity, sampleRate);
         if (retried.worstCents < refined.worstCents)
