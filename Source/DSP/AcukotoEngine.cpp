@@ -517,7 +517,7 @@ bool fitSections(DispersionFit& fit, int pairs, int stages, double omega1, doubl
 
 // Two sections start near 1.25 and 2.5 kHz, 800 Hz wide (where a steel G3's
 // fit settles), and hold the steel lyre harp's strings within 2 cents. Where
-// a partial below 5 kHz still lands more than 5 cents from the law, a section
+// a partial below 5 kHz still lands more than 2 cents from the law, a section
 // is added at 3 kHz, 800 Hz wide, and the fit resumes from where the last one
 // settled, up to four sections. At 48 kHz the gut lyre's D3 lands 25 cents
 // off with two, 11 with three and 4.2 with four, its E3 8.9 with two and 2.7
@@ -565,7 +565,7 @@ DispersionDesign refineDispersion(const DispersionDesign& firstOrder, double fun
             }
             result.worstCents = worst;
         }
-        if (result.worstCents <= 5.0)
+        if (result.worstCents <= 2.0)
             break;
     }
     return result;
@@ -646,9 +646,9 @@ DispersionDesign designDispersion(double fundamental, double inharmonicity, doub
     // Four sections fit the gut D3 within 4.2 cents over eight stages but
     // only 5.6 over seven, which the search above takes at 88.2, 176.4 and
     // 192 kHz (its raised D#3 6.8 over six): where the sections still leave a
-    // partial more than 5 cents out, the fit is tried again over the most.
+    // partial more than 1.5 cents out, the fit is tried again over the most.
     const DispersionDesign& most = best[static_cast<std::size_t>(maxDispersionStages)];
-    if (refined.worstCents > 5.0 && chosen.stages < maxDispersionStages && most.worstCents < infinity)
+    if (refined.worstCents > 1.5 && chosen.stages < maxDispersionStages && most.worstCents < infinity)
     {
         const DispersionDesign retried = refineDispersion(most, fundamental, inharmonicity, sampleRate);
         if (retried.worstCents < refined.worstCents)
@@ -712,35 +712,6 @@ ACUKOTO_FORCE_INLINE int nearestInt(double x) noexcept
 // y = x - (1 - z^-1)(c0 + c1 z^-1) / A(z) x: the section above with its unit
 // gain at DC exact in any precision (ProtocodusDSP/Filters/StringLoss.h).
 using UnitDcSection = protocodus::dsp::filters::UnitDcSection<double>;
-
-// Only paired polarisations of one stretch: designPlanes supplies the
-// same active flag and loss coefficients to both, with separate history.
-ACUKOTO_FORCE_INLINE Double2 processUnitDcPair(UnitDcSection& a, UnitDcSection& b, Double2 x) noexcept
-{
-    if (!a.active)
-        return x;
-    const Double2 prevIn = Double2::Of(a.previousInput, b.previousInput);
-    const Double2 diff = x - prevIn;
-    a.previousInput = x[0];
-    b.previousInput = x[1];
-    const Double2 prevDiff = Double2::Of(a.previousDifference, b.previousDifference);
-    const Double2 c0v = Double2::Splat(a.c0);
-    const Double2 c1v = Double2::Splat(a.c1);
-    const Double2 w = dspMath::MulAdd(c1v * prevDiff, c0v, diff);
-    a.previousDifference = diff[0];
-    b.previousDifference = diff[1];
-    const Double2 u1v = Double2::Of(a.u1, b.u1);
-    const Double2 u2v = Double2::Of(a.u2, b.u2);
-    const Double2 a1v = Double2::Splat(a.a1);
-    const Double2 a2v = Double2::Splat(a.a2);
-    const Double2 u = dspMath::MulSub(dspMath::MulSub(w, a1v, u1v), a2v, u2v);
-    const Double2 flushed = dspMath::FlushDenormal(u);
-    a.u2 = u1v[0];
-    b.u2 = u1v[1];
-    a.u1 = flushed[0];
-    b.u1 = flushed[1];
-    return x - u;
-}
 
 // The frequency ratios at which setup measures each loop's phase lag for the
 // pitch bend and the tension glide: every quarter semitone over the bend's
@@ -1088,17 +1059,20 @@ struct Loop
         const Double2 tx2 = Double2::Of(a.tx2, b.tx2);
         const Double2 ty1 = Double2::Of(a.ty1, b.ty1);
         const Double2 ty2 = Double2::Of(a.ty2, b.ty2);
-        Double2 y = dspMath::MulSub(
-            dspMath::MulSub(dspMath::MulAdd(a1 * tx1, a2, x) + tx2, a1, ty1),
-            a2, ty2);
+        // Difference form: y = tx2 + a1*(tx1 - ty1) + a2*(x - ty2), avoiding
+        // cancellation impulses when fractional coefficients or taps shift.
+        Double2 y = dspMath::MulAdd(
+            dspMath::MulAdd(tx2, a1, tx1 - ty1),
+            a2, x - ty2);
+        const Double2 flushedY = dspMath::FlushDenormal(y);
         a.tx2 = tx1[0];
         b.tx2 = tx1[1];
         a.tx1 = x[0];
         b.tx1 = x[1];
         a.ty2 = ty1[0];
         b.ty2 = ty1[1];
-        a.ty1 = y[0];
-        b.ty1 = y[1];
+        a.ty1 = flushedY[0];
+        b.ty1 = flushedY[1];
 
         const int stages = a.dispersionStages;
         const Double2 disp = Double2::Splat(a.dispersion);
@@ -1129,8 +1103,8 @@ struct Loop
             b.pairState[idx][1] = next1[1];
             y = out;
         }
-        y = processUnitDcPair(a.constantLoss, b.constantLoss, y);
-        y = processUnitDcPair(a.bendingLoss, b.bendingLoss, y);
+        y = protocodus::dsp::filters::ProcessPair(a.constantLoss, b.constantLoss, y);
+        y = protocodus::dsp::filters::ProcessPair(a.bendingLoss, b.bendingLoss, y);
         if (a.muteCoefficient != 0.0)
         {
             const Double2 mc = Double2::Splat(a.muteCoefficient);
@@ -1178,12 +1152,12 @@ struct Loop
     double read() noexcept
     {
         const double x = line[static_cast<std::size_t>((write - whole) & (delayCapacity - 1))];
-        double y = firstOrder ? thiranA1 * x + tx1 - thiranA1 * ty1
-                              : thiranA2 * x + thiranA1 * tx1 + tx2 - thiranA1 * ty1 - thiranA2 * ty2;
+        double y = firstOrder ? tx1 + thiranA1 * (x - ty1)
+                              : (tx2 + thiranA1 * (tx1 - ty1)) + thiranA2 * (x - ty2);
         tx2 = tx1;
         tx1 = x;
         ty2 = ty1;
-        ty1 = y;
+        ty1 = dspMath::FlushDenormal(y);
         for (int stage = 0; stage < dispersionStages; ++stage)
         {
             const double out = dispersion * y + dispersionState[stage];
@@ -4962,7 +4936,7 @@ constexpr double idleEnergy = 1.0e-12;
 // round trip later, where a host has not set flush-to-zero. It counts as none.
 inline float ringSquare(double square) noexcept
 {
-    return square < static_cast<double>(std::numeric_limits<float>::min()) ? 0.0f : static_cast<float>(square);
+    return dspMath::NarrowAbove(square, std::numeric_limits<float>::min());
 }
 } // namespace
 
