@@ -1,20 +1,31 @@
 #pragma once
 
+#include "PickBendingProfile.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 
 namespace acukoto::detail
 {
 // Static displacement y/(F/T) of a fixed-end string under a Gaussian
-// contact force of total F. Integrating -T y'' = F g(x-p) twice gives
-// G(0) + x/L [G(L)-G(0)] - G(x), with G''=g. The denominator keeps the
-// force on the string equal to F when a wide contact reaches an end.
-// Unlike rounding only the triangle's kink, both endpoints stay fixed.
+// contact force of total F, with optional stiff-string bending compliance
+// 1/(1 + B n^2) (Woodhouse 2004, §3.1; PickBendingProfile.h). Integrating
+// -T y'' = F g(x-p) twice gives G(0) + x/L [G(L)-G(0)] - G(x), with G''=g.
+// The denominator keeps the force on the string equal to F when a wide
+// contact reaches an end. Unlike rounding only the triangle's kink, both
+// endpoints stay fixed.
 class PluckShape
 {
 public:
-    PluckShape(double length, double point, double width, bool harmonic = false) noexcept
-        : length_(length), point_(point), width_(width), harmonic_(harmonic)
+    PluckShape(double length, double point, double width, bool harmonic = false,
+               double inharmonicity = 0.0) noexcept
+        : length_(length), point_(point), width_(width), harmonic_(harmonic),
+          bendingWidth_(inharmonicity > 0.0 && length > 0.0
+                        ? protocodus::dsp::math::Sqrt(inharmonicity) / (2.0 * protocodus::dsp::math::kPi)
+                        : 0.0),
+          profile_(width_ > 0.0 && length_ > 0.0
+                   ? (width_ / (2.0 * length_) > 1.0e-9 ? width_ / (2.0 * length_) : 1.0e-9)
+                   : 1.0e-9,
+                   bendingWidth_)
     {
         if (width_ > 0.0)
         {
@@ -54,9 +65,10 @@ private:
     // within 2e-17 of 2, so the sum below is exactly u; to the left G is
     // under 1.2e-18 of the width, beneath the last place of the chord it is
     // taken from wherever the string is more than 0.004 widths from its
-    // end. So only the few cells around the contact call erfc and exp, not
-    // every cell of the period at each note-on (they are library calls in
-    // Reason's build), and no far cell's exp underflows.
+    // end. That skips Exp/Erfc in the flexible far field and avoids underflow;
+    // when bendingWidth_ > 0, PickBendingProfile::Profile::corner() also
+    // evaluates FastMath Exp/Erfc (no libm calls) within 40*width + 12*sigma
+    // of each corner (measured stress note-on block: 7.9% -> 9.5% on M1 Max).
     double primitive(double x) const noexcept
     {
         constexpr double twoPi = 6.283185307179586476925286766559;
@@ -69,14 +81,22 @@ private:
     }
     double displacement(double x) const noexcept
     {
-        if (width_ <= 0.0)
-            return x <= point_ ? x * (length_ - point_) / length_
-                               : point_ * (length_ - x) / length_;
-        return (atLeft_ + x * (atRight_ - atLeft_) / length_ - primitive(x)) / forceShare_;
+        const double flex = width_ <= 0.0
+            ? (x <= point_ ? x * (length_ - point_) / length_
+                           : point_ * (length_ - x) / length_)
+            : (atLeft_ + x * (atRight_ - atLeft_) / length_ - primitive(x)) / forceShare_;
+        if (!(bendingWidth_ > 0.0))
+            return flex;
+        const double phase = 0.5 * x / length_;
+        const double cornerA = 0.5 * (point_ / length_);
+        const double cornerB = 1.0 - cornerA;
+        return flex - 2.0 * length_ * (profile_.corner(phase - cornerA) - profile_.corner(phase - cornerB)) / forceShare_;
     }
 
     double length_, point_, width_;
     bool harmonic_;
+    double bendingWidth_;
+    acukoto::pickBending::Profile profile_;
     double atLeft_ { 0.0 }, atRight_ { 0.0 }, forceShare_ { 1.0 };
 };
 } // namespace acukoto::detail

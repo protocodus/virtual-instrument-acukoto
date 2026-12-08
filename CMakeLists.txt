@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 
 # Acukoto: a physically modelled koto. The JUCE-free engine and performer,
 # the demo renderer and the analysis tools; there is no plug-in yet.
-project(Acukoto VERSION 0.25.26 LANGUAGES CXX)
+project(Acukoto VERSION 0.25.27 LANGUAGES CXX)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
@@ -41,6 +41,7 @@ link_libraries(Protocodus::DSP)
 add_library(AcukotoDSP STATIC
     ${ACUKOTO_DSP_SOURCES}
     Source/DSP/AcukotoEngine.h
+    Source/DSP/PickBendingProfile.h
     Source/DSP/PluckShape.h
     Source/DSP/AcukotoPerformer.h
     Source/DSP/AcukotoPresets.h
@@ -230,6 +231,10 @@ if(BUILD_TESTING)
     target_include_directories(AcukotoBoundedClearTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source")
     add_test(NAME Acukoto.BoundedClears COMMAND AcukotoBoundedClearTests)
     set_tests_properties(Acukoto.BoundedClears PROPERTIES TIMEOUT 300)
+
+    add_executable(AcukotoEnginePluckComplianceTests Tests/EnginePluckComplianceTests.cpp)
+    target_include_directories(AcukotoEnginePluckComplianceTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source")
+    add_test(NAME Acukoto.EnginePluckCompliance COMMAND AcukotoEnginePluckComplianceTests)
 
     # U11: every control reaches held and new notes after long play, through
     # the shared matrix's --reach (Tests/ParameterMatrix.h).

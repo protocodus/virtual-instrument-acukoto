@@ -4099,6 +4099,7 @@ struct AcukotoEngine::State
         double frequency { 0.0 };
         double length { 0.0 };
         double inharmonicity { 0.0 };
+        double leftInharmonicity { 0.0 };
         double intrinsicT60 { 0.0 };
         // Delta f / f per unit of the loop's mean squared wave velocity.
         double glidePerEnergy { 0.0 };
@@ -4523,7 +4524,12 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
         voice.ji = index;
 
         // Both planes of one stretch of the string, at its tension.
-        const auto designPlanes = [&] (double stretch, std::array<LoopDesign, 2>& planes, bool refine)
+        struct StretchDesign
+        {
+            double fundamentalDecay;
+            double inharmonicity;
+        };
+        const auto designPlanes = [&] (double stretch, std::array<LoopDesign, 2>& planes, bool refine) -> StretchDesign
         {
             const double frequency = waveSpeed / (2.0 * stretch);
             const double inharmonicity = pi * pi * modulus * secondMoment / (voice.tension * stretch * stretch);
@@ -4583,23 +4589,23 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
                 loop.dispersionCents = design.worstCents;
                 loop.loopDelay = fs / frequency;
             }
-            return fundamentalDecay;
+            return { fundamentalDecay, inharmonicity };
         };
         const auto designPitch = [&] (State::PitchDesign& pitch, double length, bool refine)
         {
             pitch.length = length;
-            pitch.inharmonicity = pi * pi * modulus * secondMoment / (voice.tension * length * length);
             const double stretchModulus = material.axialModulus > 0.0 ? material.axialModulus : modulus;
             pitch.glidePerEnergy = stretchModulus * area / (2.0 * voice.tension * waveSpeed * waveSpeed);
             const double frequency = waveSpeed / (2.0 * length);
-            const double intrinsicDecay = designPlanes(length, pitch.planes, refine)
-                                        - dspMath::Log(fixedEndRoundTripGain) * frequency;
+            const auto [fundamentalDecay, inharmonicity] = designPlanes(length, pitch.planes, refine);
+            pitch.inharmonicity = inharmonicity;
+            const double intrinsicDecay = fundamentalDecay - dspMath::Log(fixedEndRoundTripGain) * frequency;
             pitch.intrinsicT60 = 3.0 * dspMath::Log(10.0) / intrinsicDecay;
             pitch.roundTrip = std::clamp(static_cast<int>(dspMath::Lround(fs / frequency)), 1, delayCapacity - 1);
         };
         designPitch(voice.pitch, spec.length, true);
         voice.leftLength = std::max(0.05, body.stringSpan - spec.length);
-        designPlanes(voice.leftLength, voice.left, true);
+        voice.leftInharmonicity = designPlanes(voice.leftLength, voice.left, true).inharmonicity;
         // Its moved ji's keys take the first-order dispersion fit alone: the
         // sections' refinement over a bass key's hundred partials would take
         // most of the setup's time. Each sits at its key's equal-tempered
@@ -5989,8 +5995,9 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
     // The loop's period as the string is released: the tension glide its
     // stretch sets at once (what a re-pluck kept, plus the released
     // triangle's mean squared wave velocity, (c/2)^2 A^2 (1/x + 1/(L - x)) / L
-    // in each plane) and the bend. The wave is laid over that period, so its
-    // first round trip meets its own return.
+    // in each plane; the flexible-triangle energy is retained as a negligible
+    // approximation at koto stiffnesses B <= 5e-4) and the bend. The wave is
+    // laid over that period, so its first round trip meets its own return.
     double releasedEnergy = 0.0;
     for (int k = 1; k <= voice.roundTrip; ++k)
         releasedEnergy += voice.squares[static_cast<std::size_t>((voice.squaresIndex - k) & (delayCapacity - 1))];
@@ -6044,8 +6051,11 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
         // fingertip reaches one. Project a midpoint harmonic in physical
         // space before integrating sample cells, so a fractional period
         // introduces no interpolation error in that projection (PluckShape.h).
+        // Speaking strokes pass the unpressed inharmonicity; any over-correction
+        // under oshide's higher tension is negligible at these B values.
         const detail::PluckShape displacement(segment, pluckPoint, contact,
-                                              (style & harmonicStroke) != 0 && !rest);
+                                              (style & harmonicStroke) != 0 && !rest,
+                                              rest ? voice.leftInharmonicity : voice.inharmonicity);
         const auto shape = [&] (double x) { return kink * displacement(x); };
         // The wave reaching the bridge over the next round trip, one period
         // of the loop: first the half that travels straight there,
