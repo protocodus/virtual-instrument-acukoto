@@ -12,7 +12,9 @@
 // no string and does not depend on the block sizes, while the keys further down
 // play techniques, each as measured or derived. The thumb rests on the string below its stroke and
 // damps it unless its key is held, and a stroke across two neighbouring
-// strings reaches the nearer one after it crosses to it.
+// strings reaches the nearer one after it crosses to it. At 2x and 4x the
+// output decimator passes 20 kHz flat at a 44.1 kHz host, folds nothing
+// above -90 dB into 0-20 kHz and keeps its 31 samples of delay.
 
 #include "DSP/AcukotoPerformer.h"
 #include "DSP/AcukotoStrikes.h"
@@ -368,6 +370,53 @@ void checkStrikes(acukoto::Performer& performer)
     const auto rapTop = render(performer, { { 0.0, firstStruck + 8, 0.7f } }, 0.5, { 256 });
     check(palmTop != palmSide, "two places on the body sound alike", 0.0);
     check(palmTop != rapTop, "two hands on the body sound alike", 0.0);
+}
+
+// The decimator as prepare() builds it, at a 44.1 kHz host, where its
+// transition is narrowest. A sine goes in on the left and its cosine on the
+// right, so the sum of the two outputs' squares is the gain squared on every
+// sample. Measured: 20 kHz passes within 0.001 dB at 2x and 4x, and the fold
+// from 24.1 kHz up peaks at -90.9 dB at 2x and -90.8 dB at 4x.
+void checkDecimator()
+{
+    constexpr double host = 44100.0;
+    const auto gainDb = [&](int factor, double hz) {
+        acukoto::Performer::Decimator decimator;
+        decimator.PrepareSymmetric(factor, acukoto::Performer::decimatorDelay, acukoto::Performer::decimatorBeta,
+                                   acukoto::Performer::decimatorCutoff);
+        const double step = protocodus::dsp::math::kTwoPi * hz / (host * factor);
+        double power = 0.0;
+        constexpr int settle = 64, measured = 1024;
+        long n = 0;
+        for (int i = 0; i < settle + measured; ++i)
+        {
+            for (int k = 0; k < factor; ++k, ++n)
+                decimator.Push(protocodus::dsp::math::Double2::Of(std::sin(step * n), std::cos(step * n)));
+            const auto out = decimator.Output();
+            if (i >= settle)
+                power += out[0] * out[0] + out[1] * out[1];
+        }
+        return 10.0 * std::log10(power / measured);
+    };
+    for (const int factor : { 2, 4 })
+    {
+        for (const double hz : { 1000.0, 10000.0, 16000.0, 19000.0, 20000.0 })
+            check(std::abs(gainDb(factor, hz)) < 0.01, "the decimator is not flat to 20 kHz at 44.1 kHz", gainDb(factor, hz));
+        double fold = -400.0;
+        for (double hz = host - 20000.0; hz < 0.5 * host * factor; hz += 100.0)
+            fold = std::max(fold, gainDb(factor, hz));
+        check(fold < -90.0, "the decimator folds into 0-20 kHz at 44.1 kHz", fold);
+    }
+    // The kernel keeps its 31 host samples of delay at 2x and 4x.
+    auto performer = std::make_unique<acukoto::Performer>();
+    performer->prepare(host, 1);
+    const int direct = performer->latency();
+    for (const int factor : { 2, 4 })
+    {
+        performer->prepare(host, factor);
+        check(performer->oversampling() == factor && performer->latency() == direct + 31,
+              "oversampling changes the decimator's delay", performer->latency() - direct);
+    }
 }
 
 } // namespace
@@ -953,8 +1002,9 @@ int main()
     }
     checkStrikes(*performer);
     checkRelease();
+    checkDecimator();
 
     if (failures == 0)
-        std::printf("Acukoto.Engine: deterministic, block-size invariant, finite at every rate, decays, mutes, slurs with Legato, presses and lowers by hand, aligns pressed attacks, holds presses, shares chords, counts keys, rests sympathy, strikes the body below the strings, lets go at Release's rate and keeps its latches across tunings\n");
+        std::printf("Acukoto.Engine: deterministic, block-size invariant, finite at every rate, decays, mutes, slurs with Legato, presses and lowers by hand, aligns pressed attacks, holds presses, shares chords, counts keys, rests sympathy, strikes the body below the strings, lets go at Release's rate, keeps its latches across tunings and decimates flat to 20 kHz\n");
     return failures == 0 ? 0 : 1;
 }

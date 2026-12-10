@@ -72,13 +72,27 @@ public:
     // An instrument's own way of playing (its preset's PlayingControls).
     [[nodiscard]] static PlayingControls defaultControls(int index) noexcept;
 
-private:
     // A linear-phase Kaiser-windowed sinc, as Ceres decimates: 62 taps per
     // factor, so its delay is 31 host samples at 2x and 4x alike.
     static constexpr int decimatorDelay = 31;
+    // Passband to 20 kHz, and nothing folds into it, from a 44.1 kHz host
+    // up: the transition runs from 20 kHz to fs - 20 kHz, centred on fs/2 at
+    // every rate, so the cutoff is .5 of the output rate, and at 44.1 kHz it
+    // is 4.1/44.1 of the output rate wide. Kaiser's formulas (J. F. Kaiser,
+    // "Nonrecursive digital filter design using the I0-sinh window function",
+    // ISCAS 1974) give that transition over the kernel's 2 * 31 output
+    // samples A = 8 + 2.285 dw (N - 1) = 90.8 dB and beta = .1102 (A - 8.7)
+    // = 9.04: 20 kHz passes within .001 dB at 44.1 kHz and the fold into
+    // 0-20 kHz is about -90.6 dB (-96 dB at 48 kHz).
+    static constexpr double decimatorCutoff = 0.5;
+    static constexpr double decimatorTransition = (44100.0 - 2.0 * 20000.0) / 44100.0;
+    static constexpr double decimatorAttenuation
+        = 8.0 + 2.285 * (protocodus::dsp::math::kTwoPi * decimatorTransition) * (2 * decimatorDelay);
+    static constexpr double decimatorBeta = 0.1102 * (decimatorAttenuation - 8.7);
     using Decimator = protocodus::dsp::oversampling::IntegerFactorDecimator<
         2 * decimatorDelay, maxOversampling, protocodus::dsp::math::Double2, 1>;
 
+private:
     // Runs the output stage. Once its delay holds only silence the stage is
     // reset and skipped while the silence lasts, as a sleeping engine is, so
     // what follows depends on nothing before it, whatever the block sizes.
