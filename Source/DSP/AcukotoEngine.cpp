@@ -6604,8 +6604,16 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
         s.previousRight = volumeRight;
         s.pressureLeft = pressureLeft;
         s.pressureRight = pressureRight;
+        // A one-pole only approaches its target and, toward zero, ends in the
+        // subnormals, where each operation costs a hundred cycles with
+        // flush-to-zero off (the Rack sets none). Land on it once the rest
+        // is far below hearing (1e-12 is -240 dB re a gain of 1).
         for (std::size_t i = 0; i < s.output.size(); ++i)
-            s.output[i] += (s.outputTarget[i] - s.output[i]) * s.outputSmoothing;
+        {
+            const double remaining = s.outputTarget[i] - s.output[i];
+            s.output[i] = fastAbs(remaining) < 1.0e-12 ? s.outputTarget[i]
+                                                       : s.output[i] + remaining * s.outputSmoothing;
+        }
         // The room runs even unsent, so turning it up meets a live tail.
         double wetLeft = 0.0, wetRight = 0.0;
         s.room.Process(0.5 * (pressureLeft + pressureRight), wetLeft, wetRight);

@@ -121,8 +121,25 @@ int main()
     check(render(*performer, 10.0) == 0.0, "the instrument did not come to rest", "after a tuning switch");
     expectNone("after a tuning switch");
 
+    // A control glide whose target is zero, with the engine kept awake: the
+    // room send is turned off while the lowest string rings on for ten
+    // seconds. A one-pole that only approaches its target is subnormal after
+    // about seven. The flags are cleared after the pluck, whose pick-profile
+    // erfc may underflow once on some C libraries; that is not a decaying
+    // state.
+    performer->setInstrument(0);
+    auto dry = acukoto::Performer::defaultControls(0);
+    performer->setControls(dry);
+    performer->noteOn(note(0), 0.85f);
+    render(*performer, 0.05);
+    clearFlags();
+    dry.room = 0.0;
+    performer->setControls(dry);
+    check(render(*performer, 10.0) > 0.0, "the string stopped ringing", "room send glided to zero");
+    expectNone("room send glided to zero");
+
 #if defined(ACUKOTO_HAS_MXCSR)
-    std::printf("subnormals: no subnormal operand and no underflow in 51 s of playing with flush-to-zero off\n");
+    std::printf("subnormals: no subnormal operand and no underflow in 61 s of playing with flush-to-zero off\n");
 #else
     std::printf("subnormals: rendered; the flags are read on x86-64 only\n");
 #endif
