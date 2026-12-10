@@ -55,7 +55,11 @@ private:
         const double t = distance / sigma_;
         const double left = (ratio_ - t) * inverseSqrtTwo;
         const double right = (ratio_ + t) * inverseSqrtTwo;
-        const double gaussian = protocodus::dsp::math::Exp(-0.5 * t * t);
+        // Past t = 37 the Gaussian is below 1e-297: its terms are lost in
+        // `lower`'s rounding (which stays above e^-112 within reach_), and
+        // from t = 37.5 they would be subnormal. Taken as 0, nothing changes
+        // and the far tail stays out of that range.
+        const double gaussian = t < 37.0 ? protocodus::dsp::math::Exp(-0.5 * t * t) : 0.0;
         const double lower = left >= 0.0 ? gaussian * scaledErfc(left)
             : protocodus::dsp::math::Exp(ratio_ * (0.5 * ratio_ - t))
                 * (left < -6.0 ? 2.0 : protocodus::dsp::math::Erfc(left));
