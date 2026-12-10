@@ -1794,6 +1794,18 @@ void runModes(ModeBank& bank, const BarVector& force, StrikeDrive& strike, doubl
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
 
+// AVX2 that does not fuse a multiply and an add. When the whole file is
+// built with FMA (GCC, -march=x86-64-v3), GCC refuses to force a function
+// that has the file's target, widenAvx or std::array's accessors, inline
+// into one that turns FMA off; there the target keeps the file's FMA and
+// contraction is turned off for the function instead, which gives the same
+// unfused arithmetic.
+#if defined(__GNUC__) && !defined(__clang__) && defined(__FMA__)
+#define ACUKOTO_TARGET_AVX2_NO_FMA __attribute__((target("avx2"), optimize("fp-contract=off")))
+#else
+#define ACUKOTO_TARGET_AVX2_NO_FMA __attribute__((target("avx2,no-fma")))
+#endif
+
 // Four floats widened to four doubles, exactly. GCC 13 converts the generic
 // form in two halves through the stack, five instructions where its builtin
 // is one vcvtps2pd: in the FMA kernel's radiation sums that was a quarter
@@ -1817,7 +1829,7 @@ __attribute__((always_inline, target("avx2"))) inline WideAvx widenAvx(NarrowAvx
 // Read it once per group instead of traversing the bank four times. Every
 // output retains its original eight accumulation lanes and 0..7 reduction;
 // only independent work is interleaved, with no fused multiply-add.
-__attribute__((target("avx2,no-fma"))) void radiationSumsAvx(const ModeBank& bank,
+ACUKOTO_TARGET_AVX2_NO_FMA void radiationSumsAvx(const ModeBank& bank,
     double& left, double& right, double& leftQuadrature, double& rightQuadrature) noexcept
 {
     typedef double V __attribute__((vector_size(32), aligned(8), may_alias));
@@ -1851,7 +1863,7 @@ __attribute__((target("avx2,no-fma"))) void radiationSumsAvx(const ModeBank& ban
 // the bank before single groups do.
 constexpr int driveBlockAvx = 8 * ModeBank::lanes;
 template <int width>
-__attribute__((target("avx2,no-fma"))) void driveModesAvx(const ModeBank& bank, const float* share, int first, float* drive) noexcept
+ACUKOTO_TARGET_AVX2_NO_FMA void driveModesAvx(const ModeBank& bank, const float* share, int first, float* drive) noexcept
 {
     typedef float V __attribute__((vector_size(32),aligned(4),may_alias));
     static_assert(alignof(V)==4,"modal arrays require unaligned SIMD loads");
@@ -1872,7 +1884,7 @@ __attribute__((target("avx2,no-fma"))) void driveModesAvx(const ModeBank& bank, 
 // three passes over the bank serve all 26 coordinates; thirteen spill.
 constexpr std::size_t pullBlockAvx = 9;
 template <std::size_t coordinates>
-__attribute__((target("avx2,no-fma"))) void pullOnBarAvx(const ModeBank& bank, std::size_t first, BarVector& pull) noexcept
+ACUKOTO_TARGET_AVX2_NO_FMA void pullOnBarAvx(const ModeBank& bank, std::size_t first, BarVector& pull) noexcept
 {
     typedef float V __attribute__((vector_size(32),aligned(4),may_alias));
     static_assert(alignof(V)==4,"modal arrays require unaligned SIMD loads");
@@ -1898,7 +1910,7 @@ __attribute__((target("avx2,no-fma"))) void pullOnBarAvx(const ModeBank& bank, s
 // Runs the bank's modes one sample on under the force on the bar (and a
 // hand's, if one strikes). Returns what they radiate to each microphone (in
 // phase and in quadrature) and their pull on the bar's next velocity.
-__attribute__((target("avx2,no-fma"))) void runModesAvx(ModeBank& bank, const BarVector& force, StrikeDrive& strike, double& left, double& right,
+ACUKOTO_TARGET_AVX2_NO_FMA void runModesAvx(ModeBank& bank, const BarVector& force, StrikeDrive& strike, double& left, double& right,
               double& leftQuadrature, double& rightQuadrature, BarVector& pull) noexcept
 {
     const int count = bank.count;
@@ -2203,7 +2215,7 @@ BarVector transposeApplyPlain(const BarMatrix& matrix, const BarVector& v) noexc
 // BarMatrix::transposeApply four outputs to a vector: each output's sum
 // still runs over j in order, with no fused multiply-add, so the result is
 // the same to the bit.
-__attribute__((target("avx2,no-fma"))) BarVector transposeApplyAvx(const BarMatrix& matrix, const BarVector& v) noexcept
+ACUKOTO_TARGET_AVX2_NO_FMA BarVector transposeApplyAvx(const BarMatrix& matrix, const BarVector& v) noexcept
 {
     typedef double V __attribute__((vector_size(32), aligned(8), may_alias));
     static_assert(alignof(V) == 8, "bar matrices require unaligned SIMD loads");
