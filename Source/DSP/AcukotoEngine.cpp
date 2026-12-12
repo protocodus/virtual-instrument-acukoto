@@ -1,5 +1,6 @@
 #include "AcukotoEngine.h"
 #include "ProtocodusDSP/Control/Smoother.h"
+#include "ProtocodusDSP/Filters/StringDispersion.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Math/Builtins.h"
@@ -260,10 +261,7 @@ constexpr int dispersionPairs = 4;
 
 using LossSectionDesign = protocodus::dsp::filters::LossSectionDesign;
 
-inline double stretchedPartial(double partial, double inharmonicity) noexcept
-{
-    return protocodus::dsp::filters::StretchedPartial(partial, inharmonicity);
-}
+using protocodus::dsp::filters::StretchedPartial;
 
 inline double bendingLossRate(double partial, double inharmonicity, double factor,
                               double fundamental) noexcept
@@ -312,67 +310,17 @@ struct DispersionDesign
     std::array<std::array<double, 2>, dispersionPairs> pair {};
 };
 
-// A first-order section's phase lag and group delay, (a + z^-1)/(1 + a z^-1).
-double firstOrderLag(double a, double omega) noexcept
-{
-    double s = 0.0, c = 0.0;
-    dspMath::SinCos(omega, s, c);
-    return omega - 2.0 * dspMath::Atan2(a * s, 1.0 + a * c);
-}
+using protocodus::dsp::filters::FirstOrderAllpassLag;
+using protocodus::dsp::filters::FirstOrderAllpassGroupDelay;
+using protocodus::dsp::filters::StringDispersionErrors;
 
-double firstOrderGroupDelay(double a, double omega) noexcept
-{
-    return (1.0 - a * a) / (1.0 + 2.0 * a * dspMath::Cos(omega) + a * a);
-}
+// Reserve space in the line for the Thiran section and the loss filters.
+constexpr double minimumDispersionDelay = 8.0;
 
 // The fit's parameters: the first-order coefficient, then each second-order
 // section's pole radius and angle.
 using DispersionFit = std::array<double, 1 + 2 * dispersionPairs>;
 constexpr int maxFittedPartials = 64;
-
-// Each partial's error in cents against the stiff-string law, partials 2 to
-// `partials`, with the line a pure delay tuned to f0; false where the line
-// would be under the 8 samples the Thiran section and the loss filters need.
-bool dispersionErrors(const DispersionFit& fit, int stages, int pairs, double omega1, double inharmonicity,
-                      int partials, std::array<double, maxFittedPartials>& cents) noexcept
-{
-    const auto lag = [&] (double omega)
-    {
-        double total = stages * firstOrderLag(fit[0], omega);
-        for (int k = 0; k < pairs; ++k)
-        {
-            const Complex pole = dspMath::Polar(fit[static_cast<std::size_t>(1 + 2 * k)],
-                                                fit[static_cast<std::size_t>(2 + 2 * k)]);
-            const Complex z1 = dspMath::ExpI(-omega);
-            total += 2.0 * omega + 2.0 * (dspMath::Arg(1.0 - pole * z1) + dspMath::Arg(1.0 - dspMath::Conj(pole) * z1));
-        }
-        return total;
-    };
-    const auto groupDelay = [&] (double omega)
-    {
-        double total = stages * firstOrderGroupDelay(fit[0], omega);
-        for (int k = 0; k < pairs; ++k)
-        {
-            const double r = fit[static_cast<std::size_t>(1 + 2 * k)];
-            const double theta = fit[static_cast<std::size_t>(2 + 2 * k)];
-            total += (1.0 - r * r) / (1.0 - 2.0 * r * dspMath::Cos(omega - theta) + r * r)
-                   + (1.0 - r * r) / (1.0 - 2.0 * r * dspMath::Cos(omega + theta) + r * r);
-        }
-        return total;
-    };
-    const double delay = (2.0 * pi - lag(omega1)) / omega1;
-    if (!(delay >= 8.0))
-        return false;
-    for (int n = 2; n <= partials; ++n)
-    {
-        const double target = omega1 * stretchedPartial(n, inharmonicity);
-        double omega = target;
-        for (int iteration = 0; iteration < 4; ++iteration)
-            omega -= (omega * delay + lag(omega) - 2.0 * pi * n) / (delay + groupDelay(omega));
-        cents[static_cast<std::size_t>(n - 2)] = 1200.0 * dspMath::Log2(omega / target);
-    }
-    return true;
-}
 
 double worstOf(const std::array<double, maxFittedPartials>& cents, int partials) noexcept
 {
@@ -405,7 +353,8 @@ bool fitSections(DispersionFit& fit, int pairs, int stages, double omega1, doubl
     };
     const auto cost = [&] (const DispersionFit& p, std::array<double, maxFittedPartials>& e)
     {
-        if (!valid(p) || !dispersionErrors(p, stages, pairs, omega1, inharmonicity, partials, e))
+        if (!valid(p) || !StringDispersionErrors(p, stages, pairs, omega1, inharmonicity,
+                                                partials, minimumDispersionDelay, e))
             return std::numeric_limits<double>::infinity();
         double sum = 0.0;
         for (int n = 2; n <= partials; ++n)
@@ -529,7 +478,7 @@ DispersionDesign refineDispersion(const DispersionDesign& firstOrder, double fun
     // The partials whose stretched frequency is below the band's top.
     const double top = std::min(5000.0, 0.2 * sampleRate);
     int partials = 1;
-    while (partials < maxFittedPartials + 1 && fundamental * stretchedPartial(partials + 1, inharmonicity) < top)
+    while (partials < maxFittedPartials + 1 && fundamental * StretchedPartial(partials + 1, inharmonicity) < top)
         ++partials;
     DispersionDesign result = firstOrder;
     if (partials <= 12)
@@ -537,7 +486,8 @@ DispersionDesign refineDispersion(const DispersionDesign& firstOrder, double fun
     std::array<double, maxFittedPartials> cents {};
     DispersionFit fit {};
     fit[0] = firstOrder.coefficient;
-    if (!dispersionErrors(fit, firstOrder.stages, 0, omega1, inharmonicity, partials, cents))
+    if (!StringDispersionErrors(fit, firstOrder.stages, 0, omega1, inharmonicity,
+                                partials, minimumDispersionDelay, cents))
         return result;
     result.worstCents = worstOf(cents, partials);
 
@@ -574,25 +524,22 @@ DispersionDesign designDispersion(double fundamental, double inharmonicity, doub
 {
     const double omega1 = 2.0 * pi * fundamental / sampleRate;
     const int partials = std::clamp(static_cast<int>(dspMath::Floor(std::min(5000.0, 0.2 * sampleRate) / fundamental)), 2, 12);
-    const auto lag = firstOrderLag;
-    const auto groupDelay = firstOrderGroupDelay;
     const double infinity = std::numeric_limits<double>::infinity();
     // The worst partial's error in cents with coefficient a = -0.0025 step.
     const auto worstAt = [&] (int stages, int step)
     {
         const double a = -0.0025 * step;
-        const double delay = (2.0 * pi - stages * lag(a, omega1)) / omega1;
-        // The line, its Thiran section and the loss filters need some.
-        if (delay < 8.0)
+        const double delay = (2.0 * pi - stages * FirstOrderAllpassLag(a, omega1)) / omega1;
+        if (delay < minimumDispersionDelay)
             return infinity;
         double worst = 0.0;
         for (int n = 2; n <= partials; ++n)
         {
-            const double target = omega1 * stretchedPartial(n, inharmonicity);
+            const double target = omega1 * StretchedPartial(n, inharmonicity);
             double omega = target;
             for (int iteration = 0; iteration < 4; ++iteration)
-                omega -= (omega * delay + stages * lag(a, omega) - 2.0 * pi * n)
-                       / (delay + stages * groupDelay(a, omega));
+                omega -= (omega * delay + stages * FirstOrderAllpassLag(a, omega) - 2.0 * pi * n)
+                       / (delay + stages * FirstOrderAllpassGroupDelay(a, omega));
             worst = std::max(worst, dspMath::Abs(1200.0 * dspMath::Log2(omega / target)));
         }
         return worst;
