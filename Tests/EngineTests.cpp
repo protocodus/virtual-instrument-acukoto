@@ -382,8 +382,7 @@ void checkDecimator()
     constexpr double host = 44100.0;
     const auto gainDb = [&](int factor, double hz) {
         acukoto::Performer::Decimator decimator;
-        decimator.PrepareSymmetric(factor, acukoto::Performer::decimatorDelay, acukoto::Performer::decimatorBeta,
-                                   acukoto::Performer::decimatorCutoff);
+        acukoto::Performer::DecimatorProfile::Prepare(decimator, factor);
         const double step = protocodus::dsp::math::kTwoPi * hz / (host * factor);
         double power = 0.0;
         constexpr int settle = 64, measured = 1024;
