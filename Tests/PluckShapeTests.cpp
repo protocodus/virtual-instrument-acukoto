@@ -1,6 +1,7 @@
 #include "DSP/PluckShape.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Pickups/PickBendingProfile.h"
 
 #include <algorithm>
 #include <array>
@@ -141,9 +142,9 @@ int main()
     // asymptotic erfc regimes (x >= 26 and left < -6), and exact Fourier
     // coefficients w^2 / (1 + (2 pi m w)^2) * exp(-2 pi^2 m^2 sigma^2).
     {
-        const acukoto::pickBending::Profile zeroWidth(0.01, 0.0);
-        check(zeroWidth.corner(0.13) == 0.0 && zeroWidth.corner(0.0) == 0.0,
-              "zero bending width returns nonzero", zeroWidth.corner(0.13));
+        const protocodus::dsp::pickups::PickBendingProfile zeroWidth(0.01, 0.0);
+        check(zeroWidth.Corner(0.13) == 0.0 && zeroWidth.Corner(0.0) == 0.0,
+              "zero bending width returns nonzero", zeroWidth.Corner(0.13));
 
         for (const auto [sigma, width] : std::array<std::pair<double, double>, 4> { {
             { 0.002, 0.005 },
@@ -152,12 +153,12 @@ int main()
             { 0.015, 0.02 }
         } })
         {
-            const acukoto::pickBending::Profile profile(sigma, width);
+            const protocodus::dsp::pickups::PickBendingProfile profile(sigma, width);
             for (double phase : { 0.0, 0.003, 0.07, 0.25, 0.49 })
             {
-                const double c0 = profile.corner(phase);
-                const double cNeg = profile.corner(-phase);
-                const double cPer = profile.corner(phase + 1.0);
+                const double c0 = profile.Corner(phase);
+                const double cNeg = profile.Corner(-phase);
+                const double cPer = profile.Corner(phase + 1.0);
                 check(std::isfinite(c0) && c0 >= 0.0, "invalid PickBendingProfile corner", c0);
                 check(std::abs(c0 - cNeg) <= 1.0e-14, "PickBendingProfile is not even", c0 - cNeg);
                 check(std::abs(c0 - cPer) <= 1.0e-14, "PickBendingProfile is not periodic", c0 - cPer);
@@ -170,7 +171,7 @@ int main()
                 for (int k = 0; k < grid; ++k)
                 {
                     const double phi = static_cast<double>(k) / grid;
-                    sum += profile.corner(phi) * std::cos(2.0 * pi * m * phi) / grid;
+                    sum += profile.Corner(phi) * std::cos(2.0 * pi * m * phi) / grid;
                 }
                 const double twoPiM = 2.0 * pi * m;
                 const double expected = (width * width / (1.0 + twoPiM * twoPiM * width * width))

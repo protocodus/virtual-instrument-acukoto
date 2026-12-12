@@ -41,7 +41,6 @@ link_libraries(Protocodus::DSP)
 add_library(AcukotoDSP STATIC
     ${ACUKOTO_DSP_SOURCES}
     Source/DSP/AcukotoEngine.h
-    Source/DSP/PickBendingProfile.h
     Source/DSP/PluckShape.h
     Source/DSP/AcukotoPerformer.h
     Source/DSP/AcukotoPresets.h

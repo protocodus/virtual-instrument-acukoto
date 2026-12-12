@@ -1,8 +1,8 @@
 #pragma once
 
-#include "PickBendingProfile.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Pickups/PickBendingProfile.h"
 
 namespace acukoto::detail
 {
@@ -66,7 +66,7 @@ private:
     // under 1.2e-18 of the width, beneath the last place of the chord it is
     // taken from wherever the string is more than 0.004 widths from its
     // end. That skips Exp/Erfc in the flexible far field and avoids underflow;
-    // when bendingWidth_ > 0, PickBendingProfile::Profile::corner() also
+    // when bendingWidth_ > 0, PickBendingProfile::Corner() also
     // evaluates FastMath Exp/Erfc (no libm calls) within 40*width + 12*sigma
     // of each corner (measured stress note-on block: 7.9% -> 9.5% on M1 Max).
     double primitive(double x) const noexcept
@@ -90,13 +90,13 @@ private:
         const double phase = 0.5 * x / length_;
         const double cornerA = 0.5 * (point_ / length_);
         const double cornerB = 1.0 - cornerA;
-        return flex - 2.0 * length_ * (profile_.corner(phase - cornerA) - profile_.corner(phase - cornerB)) / forceShare_;
+        return flex - 2.0 * length_ * (profile_.Corner(phase - cornerA) - profile_.Corner(phase - cornerB)) / forceShare_;
     }
 
     double length_, point_, width_;
     bool harmonic_;
     double bendingWidth_;
-    acukoto::pickBending::Profile profile_;
+    protocodus::dsp::pickups::PickBendingProfile profile_;
     double atLeft_ { 0.0 }, atRight_ { 0.0 }, forceShare_ { 1.0 };
 };
 } // namespace acukoto::detail
