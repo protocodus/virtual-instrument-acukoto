@@ -3,6 +3,7 @@
 #include "ProtocodusDSP/Filters/StringDispersion.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
+#include "ProtocodusDSP/Filters/WaveguideLine.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/Complex.h"
 #include "ProtocodusDSP/Math/CpuFeatures.h"
@@ -240,6 +241,8 @@ constexpr double keyPress(int step, double cents) noexcept
 // note but overran the excitation buffer on a lowered one. Fixed storage
 // keeps every supported bend allocation-free rather than flattening its pitch.
 constexpr int delayCapacity = 16384;
+using History = protocodus::dsp::filters::WaveguideHistory<delayCapacity>;
+using LineTuning = protocodus::dsp::filters::WaveguideLineTuning;
 // The keys of a piano, A0 to C8: from the lowest string up every one sounds at
 // its own pitch (AcukotoEngine::noteOn, State::extension); the twelve under it
 // are a hand striking the body (AcukotoStrikes.h), those further down play techniques.
@@ -262,7 +265,6 @@ constexpr int dispersionPairs = 4;
 
 using LossSectionDesign = protocodus::dsp::filters::LossSectionDesign;
 
-using protocodus::dsp::filters::StretchedPartial;
 
 inline double bendingLossRate(double partial, double inharmonicity, double factor,
                               double fundamental) noexcept
@@ -299,38 +301,9 @@ double allpassLag(int order, double c1, double c2, double omega) noexcept
 // 21st fell 10 to 95 cents flat. Where partials past the 12th fall below
 // 5 kHz (strings under about 417 Hz), two to four second-order sections are
 // fitted with the first-order coefficient to every one of them
-// (refineDispersion).
-struct DispersionDesign
-{
-    int stages { 1 };
-    double coefficient { 0.0 };
-    double worstCents { 0.0 };
-    // Second-order sections (c2 + c1 z^-1 + z^-2) / (1 + c1 z^-1 + c2 z^-2),
-    // as { c1, c2 }; `pairs` of them are in use.
-    int pairs { 0 };
-    std::array<std::array<double, 2>, dispersionPairs> pair {};
-};
-
-using protocodus::dsp::filters::DispersionBoundary;
-using protocodus::dsp::filters::FitStringDispersion;
-using protocodus::dsp::filters::SearchFirstOrderDispersion;
-using protocodus::dsp::filters::StringDispersionErrors;
-
-// Reserve space in the line for the Thiran section and the loss filters.
-constexpr double minimumDispersionDelay = 8.0;
-
-// The fit's parameters: the first-order coefficient, then each second-order
-// section's pole radius and angle.
-using DispersionFit = std::array<double, 1 + 2 * dispersionPairs>;
-constexpr int maxFittedPartials = 64;
-
-double worstOf(const std::array<double, maxFittedPartials>& cents, int partials) noexcept
-{
-    double worst = 0.0;
-    for (int n = 2; n <= partials; ++n)
-        worst = std::max(worst, dspMath::Abs(cents[static_cast<std::size_t>(n - 2)]));
-    return worst;
-}
+// (designDispersion).
+using DispersionDesign = protocodus::dsp::filters::StringDispersionDesign;
+static_assert(dispersionPairs == DispersionDesign::maxPairs);
 
 // Two sections start near 1.25 and 2.5 kHz, 800 Hz wide, and fit a koto
 // string's partials below 5 kHz within 2 cents when two sections suffice.
@@ -339,83 +312,18 @@ double worstOf(const std::array<double, maxFittedPartials>& cents, int partials)
 // resumes from where the last one settled, up to four sections (resuming
 // keeps the upper sections from collapsing toward 0 Hz). The refined design
 // is kept only where it beats the first-order one.
-DispersionDesign refineDispersion(const DispersionDesign& firstOrder, double fundamental,
-                                  double inharmonicity, double sampleRate) noexcept
-{
-    const double omega1 = 2.0 * pi * fundamental / sampleRate;
-    // The partials whose stretched frequency is below the band's top.
-    const double top = std::min(5000.0, 0.2 * sampleRate);
-    int partials = 1;
-    while (partials < maxFittedPartials + 1 && fundamental * StretchedPartial(partials + 1, inharmonicity) < top)
-        ++partials;
-    DispersionDesign result = firstOrder;
-    if (partials <= 12)
-        return result;
-    std::array<double, maxFittedPartials> cents {};
-    DispersionFit fit {};
-    fit[0] = firstOrder.coefficient;
-    if (!StringDispersionErrors(fit, firstOrder.stages, 0, omega1, inharmonicity,
-                                partials, minimumDispersionDelay, cents))
-        return result;
-    result.worstCents = worstOf(cents, partials);
-
-    for (int pairs = 2; pairs <= dispersionPairs; ++pairs)
-    {
-        for (int k = pairs == 2 ? 0 : pairs - 1; k < pairs; ++k)
-        {
-            fit[static_cast<std::size_t>(1 + 2 * k)] = dspMath::Exp(-2.0 * pi * 800.0 / sampleRate);
-            fit[static_cast<std::size_t>(2 + 2 * k)] = 2.0 * pi * (pairs == 2 ? 1250.0 * (k + 1) : 3000.0) / sampleRate;
-        }
-        // Keep the koto's projection when a proposal would flatten the upper partials.
-        if (!FitStringDispersion(fit, firstOrder.stages, pairs, omega1, inharmonicity, partials,
-                                 minimumDispersionDelay, DispersionBoundary::ClampToZero, cents))
-            break;
-        const double worst = worstOf(cents, partials);
-        if (worst < result.worstCents)
-        {
-            result.coefficient = fit[0];
-            result.pairs = pairs;
-            for (int k = 0; k < pairs; ++k)
-            {
-                const double r = fit[static_cast<std::size_t>(1 + 2 * k)];
-                const double theta = fit[static_cast<std::size_t>(2 + 2 * k)];
-                result.pair[static_cast<std::size_t>(k)] = { -2.0 * r * dspMath::Cos(theta), r * r };
-            }
-            result.worstCents = worst;
-        }
-        if (result.worstCents <= 2.0)
-            break;
-    }
-    return result;
-}
-
 DispersionDesign designDispersion(double fundamental, double inharmonicity, double sampleRate,
                                   bool refine = true) noexcept
 {
-    const double omega1 = 2.0 * pi * fundamental / sampleRate;
-    const int partials = std::clamp(static_cast<int>(dspMath::Floor(std::min(5000.0, 0.2 * sampleRate) / fundamental)), 2, 12);
-    // Prefer the fewest stages within a cent. Search the maximum order
-    // separately only when a refined design still needs a retry.
-    const auto search = [&] (int firstStage) {
-        const auto best = SearchFirstOrderDispersion(
-            omega1, inharmonicity, partials, minimumDispersionDelay, firstStage, maxDispersionStages, 1.0);
-        return DispersionDesign { best.stages, best.coefficient, best.worstCents };
+    // Reserve eight samples for the Thiran section and loss filters.
+    // Project positive proposals to zero to keep the upper partials from flattening.
+    const protocodus::dsp::filters::StringDispersionOptions options {
+        maxDispersionStages, 8.0, std::min(5000.0, 0.2 * sampleRate),
+        800.0, { 1250.0, 2500.0, 3000.0, 3000.0 },
+        protocodus::dsp::filters::DispersionBoundary::ClampToZero, 2.0
     };
-    const DispersionDesign chosen = search(1);
-    if (!refine)
-        return chosen;
-    DispersionDesign refined = refineDispersion(chosen, fundamental, inharmonicity, sampleRate);
-    if (refined.worstCents > 2.0 && chosen.stages < maxDispersionStages)
-    {
-        const DispersionDesign most = search(maxDispersionStages);
-        if (dspMath::IsFinite(most.worstCents))
-        {
-            const DispersionDesign retried = refineDispersion(most, fundamental, inharmonicity, sampleRate);
-            if (retried.worstCents < refined.worstCents)
-                refined = retried;
-        }
-    }
-    return refined;
+    return protocodus::dsp::filters::DesignStringDispersion(
+        fundamental, inharmonicity, sampleRate, options, refine);
 }
 
 Complex lossSectionResponse(const LossSectionDesign& s, double omega) noexcept
@@ -457,10 +365,6 @@ inline bool fastFinite(double x) noexcept { return protocodus::dsp::math::IsFini
 // (Aculele d6c184b, Aculyre 61889b1). A value less its whole part is exact,
 // so these are the library's integers for every such value
 // (Acukoto.LoopPair); adding a half first would round 0.5 - 2^-54 up.
-ACUKOTO_FORCE_INLINE int floorInt(double x) noexcept
-{
-    return dspMath::FloorToInt(x);
-}
 ACUKOTO_FORCE_INLINE int ceilInt(double x) noexcept
 {
     return dspMath::CeilToInt(x);
@@ -561,8 +465,7 @@ constexpr double firstOrderDelayCutoff = 2.0001;
 // ordinary 1.3/2.3 tap switch has a substantial phase gap near Nyquist.
 int wholeFor(double samples) noexcept
 {
-    return samples < 8.0 ? std::max(1, ceilInt(samples - firstOrderDelayCutoff))
-                         : floorInt(samples - 1.3);
+    return protocodus::dsp::filters::WaveguideLineTap(samples, firstOrderDelayCutoff);
 }
 
 // What sets one polarisation's pitch: its frequency, its filters and the
@@ -619,21 +522,6 @@ struct LoopDesign
         return lag;
     }
 };
-
-// Zeroes `count` slots of a ring from `start` on (any integer: it wraps). The
-// rings are megabytes and a clear runs inside an audio block, so each one
-// zeroes only what can still be read, with the reason beside it.
-template <std::size_t Capacity>
-void clearRing(std::array<float, Capacity>& ring, int start, int count) noexcept
-{
-    static_assert((Capacity & (Capacity - 1)) == 0, "a ring's size is a power of two");
-    const int capacity = static_cast<int>(Capacity);
-    start &= capacity - 1;
-    count = std::clamp(count, 0, capacity);
-    const int first = std::min(count, capacity - start);
-    std::fill_n(ring.begin() + start, first, 0.0f);
-    std::fill_n(ring.begin(), count - first, 0.0f);
-}
 
 // One polarisation of one stretch of a string: the round trip from the
 // bridge (the ji) to the stretch's fixed end (the ryukaku or the unkaku) and
@@ -710,11 +598,9 @@ struct Loop
     // the cursor (pluck and runScrapes raise pendingAhead over what they
     // add; what a tsume stops is only scaled), and each sample's read zeroes
     // its slot as the cursor passes, so the rest of the ring is zero already.
-    void silence() noexcept
+    void silence(bool rewind = false) noexcept
     {
-        clearRing(line, write - reach(), reach());
-        clearRing(pending, write, pendingAhead);
-        pendingAhead = 0;
+        History::Clear(line.data(), pending.data(), write, pendingAhead, reach(), rewind);
         tx1 = tx2 = ty1 = ty2 = last = 0.0;
         dispersionState.fill(0.0);
         pairState = {};
@@ -725,14 +611,8 @@ struct Loop
 
     void reset() noexcept
     {
-        // Back to where prepare() leaves the line, so a reset plays as a
-        // fresh instance does, sample for sample. What is still to arrive
-        // lies ahead of the old cursor and is cleared there; silence() then
-        // clears the line behind the new one.
-        clearRing(pending, write, pendingAhead);
-        pendingAhead = 0;
-        write = 0;
-        silence();
+        // Discard pending arrivals at the old cursor before rewinding.
+        silence(true);
         muteCoefficient = muteDelay = 0.0;
         damping = dampingTarget = 1.0;
         dampingStep = 0.0;
@@ -887,21 +767,9 @@ struct Loop
             a.damping = b.damping = damping;
             a.dampingStep = b.dampingStep = step;
         }
-        Double2 arriving = Double2::Splat(0.0);
-        if (a.pendingAhead > 0)
-        {
-            --a.pendingAhead;
-            float& slot = a.pending[static_cast<std::size_t>(write)];
-            arriving.v[0] = static_cast<double>(slot);
-            slot = 0.0f;
-        }
-        if (b.pendingAhead > 0)
-        {
-            --b.pendingAhead;
-            float& slot = b.pending[static_cast<std::size_t>(write)];
-            arriving.v[1] = static_cast<double>(slot);
-            slot = 0.0f;
-        }
+        const Double2 arriving = Double2::Of(
+            History::Consume(a.pending.data(), write, a.pendingAhead),
+            History::Consume(b.pending.data(), write, b.pendingAhead));
         const Double2 g = Double2::Splat(a.gain);
         const Double2 d = Double2::Splat(a.damping);
         y = dspMath::MulAdd(arriving, y * g, d);
@@ -948,14 +816,7 @@ struct Loop
                 dampingStep = 0.0;
             }
         }
-        float arriving = 0.0f;
-        if (pendingAhead > 0)
-        {
-            --pendingAhead;
-            float& slot = pending[static_cast<std::size_t>(write)];
-            arriving = slot;
-            slot = 0.0f;
-        }
+        const float arriving = History::Consume(pending.data(), write, pendingAhead);
         y = y * gain * damping + arriving;
         last = y;
         return y;
@@ -3891,7 +3752,7 @@ struct AcukotoEngine::State
 
         void clearSquares() noexcept
         {
-            clearRing(squares, squaresIndex - longestRoundTrip, longestRoundTrip);
+            History::ClearSpan(squares.data(), squaresIndex - longestRoundTrip, longestRoundTrip);
             squaresSum = 0.0;
         }
 
@@ -4466,65 +4327,34 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
                 }
                 return 0.5 * (leads[0] + leads[1]);
             };
-            const auto lagAt = [&] (const LoopDesign& loop, double omega, double lineDelay, double lead)
-            {
-                const int whole = wholeFor(lineDelay);
-                const double fraction = lineDelay - whole;
-                double t1 = 0.0, t2 = 0.0;
-                const int order = lineDelay <= firstOrderDelayCutoff ? 1 : 2;
-                if (order == 1)
-                    t1 = protocodus::dsp::filters::Thiran1Coefficient(fraction);
-                else
-                    protocodus::dsp::filters::Thiran2Coefficients(fraction, t1, t2);
-                return omega * whole + allpassLag(order, t1, t2, omega) + loop.filterLag(omega) - lead;
-            };
             const double omega0 = 2.0 * pi * f0 / fs;
             const double lead0 = reflectionLead(f0);
-            for (int plane = 0; plane < 2; ++plane)
-            {
-                LoopDesign& loop = planes[static_cast<std::size_t>(plane)];
-                double lower = lagAt(loop, omega0, 6.0, lead0) < 2.0 * pi ? 6.0 : minimumLineDelay;
-                double upper = delayCapacity - 16.0;
-                for (int iteration = 0; iteration < 60; ++iteration)
-                {
-                    const double middle = 0.5 * (lower + upper);
-                    if (lagAt(loop, omega0, middle, lead0) < 2.0 * pi)
-                        lower = middle;
-                    else
-                        upper = middle;
-                }
-                loop.restLineDelay = 0.5 * (lower + upper);
-            }
+            // Both planes have the same loss and dispersion filters and use
+            // the mean reflection lead. Solve one line for the pair.
+            LoopDesign& loop = planes[0];
+            const LineTuning rest { omega0, loop.filterLag(omega0), lead0, firstOrderDelayCutoff };
+            const double lower = rest.Lag(6.0, allpassLag) < 2.0 * pi ? 6.0 : minimumLineDelay;
+            loop.restLineDelay = rest.Solve(lower, delayCapacity - 16.0, allpassLag);
             for (std::size_t k = 0; k < bendRatios.size(); ++k)
             {
                 const double omega = omega0 * bendRatios[k];
                 const double lead = bends ? reflectionLead(omega * fs / (2.0 * pi)) : lead0;
-                for (int plane = 0; plane < 2; ++plane)
+                const LineTuning tuning { omega, loop.filterLag(omega), lead, firstOrderDelayCutoff };
+                loop.lagCycles[k] = (tuning.Lag(loop.restLineDelay, allpassLag)
+                                     - omega * loop.restLineDelay) / (2.0 * pi);
+                const double estimated = (1.0 - loop.lagCycles[k]) * loop.loopDelay / bendRatios[k];
+                if (estimated < 8.0
+                    && tuning.Lag(8.0, allpassLag) >= 2.0 * pi)
                 {
-                    LoopDesign& loop = planes[static_cast<std::size_t>(plane)];
-                    loop.lagCycles[k] = (lagAt(loop, omega, loop.restLineDelay, lead)
-                                         - omega * loop.restLineDelay) / (2.0 * pi);
-                    const double estimated = (1.0 - loop.lagCycles[k]) * loop.loopDelay / bendRatios[k];
-                    if (estimated < 8.0
-                        && lagAt(loop, omega, 8.0, lead) >= 2.0 * pi)
-                    {
-                        // Near Nyquist the interpolator's phase depends strongly
-                        // on its own fractional delay. Solve that actual section,
-                        // rather than scaling the phase measured at the rest tap.
-                        double lower = minimumLineDelay, upper = 8.0;
-                        for (int iteration = 0; iteration < 60; ++iteration)
-                        {
-                            const double middle = 0.5 * (lower + upper);
-                            if (lagAt(loop, omega, middle, lead) < 2.0 * pi)
-                                lower = middle;
-                            else
-                                upper = middle;
-                        }
-                        const double line = 0.5 * (lower + upper);
-                        loop.lagCycles[k] = 1.0 - line * bendRatios[k] / loop.loopDelay;
-                    }
+                    // Near Nyquist the interpolator's phase depends strongly
+                    // on its own fractional delay. Solve that actual section,
+                    // rather than scaling the phase measured at the rest tap.
+                    const double line = tuning.Solve(minimumLineDelay, 8.0, allpassLag);
+                    loop.lagCycles[k] = 1.0 - line * bendRatios[k] / loop.loopDelay;
                 }
             }
+            planes[1].restLineDelay = loop.restLineDelay;
+            planes[1].lagCycles = loop.lagCycles;
         };
         tune(voice.pitch.planes, true);
         tune(voice.left, true);
@@ -5816,26 +5646,15 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
             mean += smoothed;
         }
         mean /= count;
-        for (int k = 0; k < count; ++k)
-            wave[static_cast<std::size_t>(k)] -= mean;
-        for (int k = 0; k < count; ++k)
-        {
-            const double value = wave[static_cast<std::size_t>(k)];
-            const auto slot = static_cast<std::size_t>((loop.write + k) & (delayCapacity - 1));
-            loop.pending[slot] += static_cast<float>(value);
-            if (!rest && k < voice.roundTrip)
-            {
-                float& square = voice.squares[static_cast<std::size_t>((voice.squaresIndex - voice.roundTrip + k)
-                                                                       & (delayCapacity - 1))];
-                square += ringSquare(value * value);
-            }
-        }
-        loop.pendingAhead = std::max(loop.pendingAhead, count);
+        const double firstSample = History::AddFirstTrip(
+            wave.data(), count, mean, loop.pending.data(), loop.write, loop.pendingAhead,
+            voice.squares.data(), voice.squaresIndex, rest ? 0 : voice.roundTrip,
+            [](double value) { return ringSquare(value * value); });
         // The held force stood on the bridge before the release: the body
         // starts deflected under it, so only what the release changes
         // reaches it, and the top springs back as the wave's mean force
         // falls to zero.
-        const double heldForce = 2.0 * voice.impedance * wave[0];
+        const double heldForce = 2.0 * voice.impedance * firstSample;
         if (plane == 0)
         {
             for (std::size_t c = 0; c < barCoordinates; ++c)

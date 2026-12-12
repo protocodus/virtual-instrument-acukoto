@@ -13,7 +13,7 @@
 //    is zero, and all of `pending`; and an engine whose rings then hold a
 //    loud value everywhere else plays, bit for bit, as one whose rings are
 //    zero there, which is the full clear.
-//  - clearRing itself and one loop's clears, across the ring's end.
+//  - ClearSpan itself and one loop's clears, across the ring's end.
 //  - A pluck on a sounding string, with the tsume and with a bare finger,
 //    leaves every slot of the energy ring beyond the voice's longest round
 //    trip as it was, and plays, bit for bit, the same whatever those hold.
@@ -79,7 +79,7 @@ void clearRingWraps()
     const auto zeros = [&] (int start, int count)
     {
         ring.fill(1.0f);
-        acukoto::clearRing(ring, start, count);
+        protocodus::dsp::filters::WaveguideHistory<16>::ClearSpan(ring.data(), start, count);
         for (int k = 0; k < 16; ++k)
         {
             const bool inside = ((k - start) & 15) < count;
@@ -91,7 +91,7 @@ void clearRingWraps()
             zeros(start, count);
     // More than the ring holds is the whole ring.
     ring.fill(1.0f);
-    acukoto::clearRing(ring, 9, 40);
+    protocodus::dsp::filters::WaveguideHistory<16>::ClearSpan(ring.data(), 9, 40);
     for (float value : ring)
         check(value == 0.0f, "clearRing beyond the ring's size");
 }
