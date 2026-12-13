@@ -10,6 +10,7 @@
 #include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/LinearAlgebra.h"
+#include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Modal/BridgeMatrix.h"
 #include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
@@ -1820,29 +1821,7 @@ __attribute__((target("avx2,fma"))) BarVector transposeApplyFma(const BarMatrix&
 // Ziggurat because AcukotoPresets/KeyTouches/Strikes touch tables are
 // calibrated to Box-Muller's mapping; libm-free FastMath Log/Cos shifts draws
 // only by ULPs (Acukoto.Levels stays within 0.01 dB).
-struct Random
-{
-    std::uint64_t state { 0x9e3779b97f4a7c15ull };
-    void seed(std::uint64_t value) noexcept { state = value ? value : 0x9e3779b97f4a7c15ull; }
-    std::uint64_t next() noexcept
-    {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        return state;
-    }
-    // Uniform in [-1, 1).
-    double bipolar() noexcept
-    {
-        return static_cast<double>(next() >> 11) * (2.0 / 9007199254740992.0) - 1.0;
-    }
-    // Standard normal (Box-Muller), cut at three deviations.
-    double gaussian() noexcept
-    {
-        const double u = (static_cast<double>(next() >> 11) + 1.0) * (1.0 / 9007199254740992.0);
-        return dspMath::Clamp(fastSqrt(-2.0 * dspMath::Log(u)) * dspMath::Cos(pi * bipolar()), -3.0, 3.0);
-    }
-};
+using Random = dspMath::BoxMullerNoise;
 
 // The walls' mode damping: paulownia's own Q across the grain, 60, the lower
 // of the two Coaldrake measured (JASA 148 (2020) 3153, Table I; 140 along
@@ -3946,8 +3925,8 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
     s.instrument = instrument;
     const double fs = sampleRate_;
     stringCount_ = std::clamp(instrument.stringCount, 1, maxStrings);
-    s.random.seed(0x5eed1ac0ffeeull);
-    s.hand.seed(0x1ef7a11dull);
+    s.random.Seed(0x5eed1ac0ffeeull);
+    s.hand.Seed(0x1ef7a11dull);
 
     // ---- The body ---------------------------------------------------------
     const BodySpec& body = instrument.body;
@@ -4382,8 +4361,8 @@ void AcukotoEngine::reset() noexcept
     s.idle = true;
     s.quietSamples = 0;
     s.controlCountdown = 0;
-    s.random.seed(0x5eed1ac0ffeeull);
-    s.hand.seed(0x1ef7a11dull);
+    s.random.Seed(0x5eed1ac0ffeeull);
+    s.hand.Seed(0x1ef7a11dull);
     s.bend = s.bendTarget;
     s.handString = -1;
     s.output = s.outputTarget;
@@ -4836,7 +4815,7 @@ ACUKOTO_NOINLINE void AcukotoEngine::runScrapes() noexcept
         const double stroke = scrape.twoWay ? (doubled >= 1.0 ? doubled - 1.0 : doubled) : t;
         const double length = voice.length;
         const double x = std::clamp(scrape.from + (scrape.to - scrape.from) * travel, 0.0, 0.8 * length);
-        const double noise = s.random.gaussian();
+        const double noise = s.random.ClippedGaussian();
         const double y = scrape.b0 * (noise - scrape.x2) - scrape.a1 * scrape.y1 - scrape.a2 * scrape.y2;
         scrape.x2 = scrape.x1;
         scrape.x1 = noise;
@@ -5028,8 +5007,8 @@ void AcukotoEngine::startNote(int index, int midiNote, float velocity, int press
 int AcukotoEngine::strokeInterval(double nominal) noexcept
 {
     State& s = *state_;
-    const double motor = strokeMotorSpread * sampleRate_ * s.random.gaussian();
-    const double samples = (nominal + strokeTimerSpread * s.random.gaussian()) * sampleRate_ + motor - s.strokeDelay;
+    const double motor = strokeMotorSpread * sampleRate_ * s.random.ClippedGaussian();
+    const double samples = (nominal + strokeTimerSpread * s.random.ClippedGaussian()) * sampleRate_ + motor - s.strokeDelay;
     s.strokeDelay = motor;
     return std::max(1, nearestInt(samples));
 }
@@ -5277,7 +5256,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
     const auto deviation = [&] (int k)
     {
         double& d = memory.deviation[static_cast<std::size_t>(k)];
-        d = held * d + fresh * s.random.gaussian();
+        d = held * d + fresh * s.random.ClippedGaussian();
         return d;
     };
     constexpr double distanceSpread = 0.008;
@@ -5837,7 +5816,7 @@ ACUKOTO_NOINLINE void AcukotoEngine::runControlTick() noexcept
         {
             // A unit-variance one-pole of the hand's draws.
             voice.pressWaver = s.waverPole * voice.pressWaver
-                             + s.waverNormalization * s.hand.gaussian();
+                             + s.waverNormalization * s.hand.ClippedGaussian();
             press = fastSqrt(1.0 + (press * press - 1.0)
                                  * (1.0 + 2.0 * pressForceSpread * voice.pressWaver));
         }
