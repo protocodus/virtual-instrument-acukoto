@@ -163,7 +163,7 @@ int main()
                 x = draw();
         for (double& x : v)
             x = trial == 0 ? 0.0 : draw();
-        const acukoto::BarVector reference = matrix.transposeApply(v);
+        const acukoto::BarVector reference = matrix.ApplyColumns<acukoto::barProducts>(v);
         const acukoto::BarVector actual = acukoto::transposeApplyAvx(matrix, v);
         if (std::memcmp(&reference, &actual, sizeof reference) != 0)
         {
@@ -270,7 +270,7 @@ int main()
                 x = draw();
         for (double& x : v)
             x = trial == 0 ? 0.0 : draw();
-        const acukoto::BarVector reference = matrix.transposeApply(v);
+        const acukoto::BarVector reference = matrix.ApplyColumns<acukoto::barProducts>(v);
         const acukoto::BarVector actual = acukoto::transposeApplyFma(matrix, v);
         if (!near(reference.data(), actual.data(), reference.size(), 1.0e-12))
         {

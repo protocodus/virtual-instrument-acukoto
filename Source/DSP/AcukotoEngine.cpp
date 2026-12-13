@@ -10,6 +10,7 @@
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/LinearAlgebra.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Modal/BridgeMatrix.h"
 #include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
 #include "AcukotoStrikes.h"
 #include "PluckShape.h"
@@ -1769,74 +1770,16 @@ __attribute__((target("avx2,fma"))) void runModesFma(ModeBank& bank, const BarVe
 
 #endif
 
-struct BarMatrix
-{
-    std::array<std::array<double, barCoordinates>, barCoordinates> m {};
-
-    static BarMatrix identity() noexcept
-    {
-        BarMatrix r;
-        for (std::size_t i = 0; i < barCoordinates; ++i)
-            r.m[i][i] = 1.0;
-        return r;
-    }
-    BarMatrix operator*(const BarMatrix& o) const noexcept
-    {
-        BarMatrix r;
-        for (std::size_t i = 0; i < barCoordinates; ++i)
-            for (std::size_t j = 0; j < barCoordinates; ++j)
-                for (std::size_t k = 0; k < barCoordinates; ++k)
-                    r.m[i][j] += m[i][k] * o.m[k][j];
-        return r;
-    }
-    BarMatrix transposed() const noexcept
-    {
-        BarMatrix r;
-        for (std::size_t i = 0; i < barCoordinates; ++i)
-            for (std::size_t j = 0; j < barCoordinates; ++j)
-                r.m[j][i] = m[i][j];
-        return r;
-    }
-    // m^T v. Each output's sum runs over j in order, as m v's would on the
-    // untransposed matrix, while the outputs run side by side as vectors.
-    ACUKOTO_FORCE_INLINE BarVector transposeApply(const BarVector& v) const noexcept
-    {
-#if defined(__clang__) || defined(__GNUC__)
-        Double2 r[barCoordinates / 2] {};
-        for (std::size_t j = 0; j < barCoordinates; ++j)
-        {
-            const Double2 vj = Double2::Splat(v[j]);
-            const double* row = m[j].data();
-#if defined(__clang__)
-#pragma unroll
-#endif
-            for (std::size_t i = 0; i < barCoordinates / 2; ++i)
-                r[i] += Double2::Load(row + 2 * i) * vj;
-        }
-        BarVector out;
-#if defined(__clang__)
-#pragma unroll
-#endif
-        for (std::size_t i = 0; i < barCoordinates / 2; ++i)
-            r[i].Store(out.data() + 2 * i);
-        return out;
-#else
-        BarVector r {};
-        for (std::size_t j = 0; j < barCoordinates; ++j)
-            for (std::size_t i = 0; i < barCoordinates; ++i)
-                r[i] += m[j][i] * v[j];
-        return r;
-#endif
-    }
-};
+using BarMatrix = protocodus::dsp::modal::BridgeMatrix<barCoordinates>;
+constexpr auto barProducts = protocodus::dsp::modal::BridgeProducts::Separate;
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
 BarVector transposeApplyPlain(const BarMatrix& matrix, const BarVector& v) noexcept
 {
-    return matrix.transposeApply(v);
+    return matrix.ApplyColumns<barProducts>(v);
 }
 
-// BarMatrix::transposeApply four outputs to a vector: each output's sum
+// BarMatrix::ApplyColumns four outputs to a vector: each output's sum
 // still runs over j in order, with no fused multiply-add, so the result is
 // the same to the bit.
 ACUKOTO_TARGET_AVX2_NO_FMA BarVector transposeApplyAvx(const BarMatrix& matrix, const BarVector& v) noexcept
@@ -3934,7 +3877,7 @@ struct AcukotoEngine::State
     // mobility Y0 of the modes, which hold each ji's own mass and feet, the
     // strings' generalized impedance Zg (both stretches of every string; it
     // is diagonal, kept as its diagonal) and solve = (I + Y0 Zg)^-1. The
-    // two matrices are kept transposed for BarMatrix::transposeApply.
+    // two matrices are kept transposed for BarMatrix::ApplyColumns.
     BarVector stringImpedance {};
     BarMatrix immediateMobilityTransposed {};
     BarMatrix solveTransposed {};
@@ -4200,7 +4143,7 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
             for (std::size_t j = 0; j < barCoordinates; ++j)
                 y0m.m[i][j] += mode.b0 * mode.participation[i] * mode.participation[j];
     }
-    s.immediateMobilityTransposed = y0m.transposed();
+    s.immediateMobilityTransposed = y0m.Transposed();
     s.strikeMobility = {};
     for (std::size_t key = 0; key < strikeKeys.size(); ++key)
         for (int k = 0; k < s.modeCount; ++k)
@@ -4244,14 +4187,7 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
     }
     for (std::size_t i = 0; i < barCoordinates; ++i)
         s.stringImpedance[i] = zg.m[i][i];
-    BarMatrix junction = BarMatrix::identity();
-    const BarMatrix product = y0m * zg;
-    for (std::size_t i = 0; i < barCoordinates; ++i)
-        for (std::size_t j = 0; j < barCoordinates; ++j)
-            junction.m[i][j] += product.m[i][j];
-    BarMatrix solve;
-    solve.m = dspMath::Inverse(junction.m);
-    s.solveTransposed = solve.transposed();
+    s.solveTransposed = y0m.LoadedInverse(zg).Transposed();
 
     // ---- Tuning: each port's reflection phase from the continuous model --
     // Each stretch's loop, both planes, sees the ji loaded by every other
@@ -6053,7 +5989,7 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
         BarVector rhs = s.applyTransposed(y0, drive);
 #else
-        BarVector rhs = y0.transposeApply(drive);
+        BarVector rhs = y0.ApplyColumns<barProducts>(drive);
 #endif
         for (std::size_t i = 0; i < barCoordinates; ++i)
             rhs[i] += past[i];
@@ -6063,7 +5999,7 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
         const BarVector velocity = s.applyTransposed(solve, rhs);
 #else
-        const BarVector velocity = solve.transposeApply(rhs);
+        const BarVector velocity = solve.ApplyColumns<barProducts>(rhs);
 #endif
         BarVector plateForce;
         for (std::size_t i = 0; i < barCoordinates; ++i)
