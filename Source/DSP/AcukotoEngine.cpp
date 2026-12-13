@@ -13,6 +13,7 @@
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Modal/BridgeMatrix.h"
+#include "ProtocodusDSP/Modal/ResonatorBlock.h"
 #include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
 #include "AcukotoStrikes.h"
 #include "PluckShape.h"
@@ -1276,6 +1277,16 @@ void runModes(ModeBank& bank, const BarVector& force, StrikeDrive& strike, doubl
     double* s2 = bank.s2.data();
     float* pullState = bank.pullState.data();
     double* y = bank.y.data();
+    // Scale each mode once after summing all bar and strike forces.
+    const auto advance = [&](int k) noexcept
+    {
+        const auto d = dspMath::Float4::Load(drive + k);
+        using protocodus::dsp::modal::ModeProducts;
+        return protocodus::dsp::modal::AdvanceModes4<ModeProducts::Separate>(
+            Double2::Load(b0 + k) * dspMath::WidenLow(d),
+            Double2::Load(b0 + k + 2) * dspMath::WidenHigh(d),
+            a1 + k, a2 + k, s1 + k, s2 + k, pullState + k);
+    };
 #if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
     Double2 l0 = Double2::Splat(0.0), l1 = Double2::Splat(0.0), l2 = Double2::Splat(0.0), l3 = Double2::Splat(0.0);
     Double2 r0 = Double2::Splat(0.0), r1 = Double2::Splat(0.0), r2 = Double2::Splat(0.0), r3 = Double2::Splat(0.0);
@@ -1293,40 +1304,25 @@ void runModes(ModeBank& bank, const BarVector& force, StrikeDrive& strike, doubl
     const auto stepHalf = [&] (int k, Double2& la, Double2& lb, Double2& ra, Double2& rb,
                                Double2& lqa, Double2& lqb, Double2& rqa, Double2& rqb) __attribute__((always_inline)) noexcept
     {
-        const Float4 d4 = *reinterpret_cast<const Float4*>(drive + k);
-        const Double2 d0 = Double2::Of(static_cast<double>(d4[0]), static_cast<double>(d4[1]));
-        const Double2 d1 = Double2::Of(static_cast<double>(d4[2]), static_cast<double>(d4[3]));
-        const Double2 x0 = Double2::Load(b0 + k) * d0;
-        const Double2 x1 = Double2::Load(b0 + k + 2) * d1;
-        const Double2 v0 = x0 + Double2::Load(s1 + k);
-        const Double2 v1 = x1 + Double2::Load(s1 + k + 2);
-        const Double2 n0 = Double2::Load(s2 + k) - Double2::Load(a1 + k) * v0;
-        const Double2 n1 = Double2::Load(s2 + k + 2) - Double2::Load(a1 + k + 2) * v1;
-        (-x0 - Double2::Load(a2 + k) * v0).Store(s2 + k);
-        (-x1 - Double2::Load(a2 + k + 2) * v1).Store(s2 + k + 2);
-        n0.Store(s1 + k);
-        n1.Store(s1 + k + 2);
+        const auto out = advance(k);
+        const Double2 v0 = out.low, v1 = out.high;
         if (needY)
         {
             v0.Store(y + k);
             v1.Store(y + k + 2);
         }
-        *reinterpret_cast<Float4*>(pullState + k) = Float4 {
-            static_cast<float>(n0[0]), static_cast<float>(n0[1]),
-            static_cast<float>(n1[0]), static_cast<float>(n1[1])
-        };
-        const Float4 wl = *reinterpret_cast<const Float4*>(wL + k);
-        const Float4 wr = *reinterpret_cast<const Float4*>(wR + k);
-        const Float4 wlq = *reinterpret_cast<const Float4*>(wLQ + k);
-        const Float4 wrq = *reinterpret_cast<const Float4*>(wRQ + k);
-        la += Double2::Of(static_cast<double>(wl[0]), static_cast<double>(wl[1])) * v0;
-        lb += Double2::Of(static_cast<double>(wl[2]), static_cast<double>(wl[3])) * v1;
-        ra += Double2::Of(static_cast<double>(wr[0]), static_cast<double>(wr[1])) * v0;
-        rb += Double2::Of(static_cast<double>(wr[2]), static_cast<double>(wr[3])) * v1;
-        lqa += Double2::Of(static_cast<double>(wlq[0]), static_cast<double>(wlq[1])) * v0;
-        lqb += Double2::Of(static_cast<double>(wlq[2]), static_cast<double>(wlq[3])) * v1;
-        rqa += Double2::Of(static_cast<double>(wrq[0]), static_cast<double>(wrq[1])) * v0;
-        rqb += Double2::Of(static_cast<double>(wrq[2]), static_cast<double>(wrq[3])) * v1;
+        const auto wl = dspMath::Float4::Load(wL + k);
+        const auto wr = dspMath::Float4::Load(wR + k);
+        const auto wlq = dspMath::Float4::Load(wLQ + k);
+        const auto wrq = dspMath::Float4::Load(wRQ + k);
+        la += dspMath::WidenLow(wl) * v0;
+        lb += dspMath::WidenHigh(wl) * v1;
+        ra += dspMath::WidenLow(wr) * v0;
+        rb += dspMath::WidenHigh(wr) * v1;
+        lqa += dspMath::WidenLow(wlq) * v0;
+        lqb += dspMath::WidenHigh(wlq) * v1;
+        rqa += dspMath::WidenLow(wrq) * v0;
+        rqb += dspMath::WidenHigh(wrq) * v1;
     };
     for (int group = 0; group < count; group += ModeBank::lanes)
     {
@@ -1341,38 +1337,12 @@ void runModes(ModeBank& bank, const BarVector& force, StrikeDrive& strike, doubl
     right = sr[0] + sr[1];
     leftQuadrature = slq[0] + slq[1];
     rightQuadrature = srq[0] + srq[1];
-#elif defined(__clang__) || defined(__GNUC__)
+#else
     for (int k = 0; k < count; k += 4)
     {
-        const Float4 d4 = *reinterpret_cast<const Float4*>(drive + k);
-        const Double2 d0 = Double2::Of(static_cast<double>(d4[0]), static_cast<double>(d4[1]));
-        const Double2 d1 = Double2::Of(static_cast<double>(d4[2]), static_cast<double>(d4[3]));
-        const Double2 x0 = Double2::Load(b0 + k) * d0;
-        const Double2 x1 = Double2::Load(b0 + k + 2) * d1;
-        const Double2 v0 = x0 + Double2::Load(s1 + k);
-        const Double2 v1 = x1 + Double2::Load(s1 + k + 2);
-        const Double2 n0 = Double2::Load(s2 + k) - Double2::Load(a1 + k) * v0;
-        const Double2 n1 = Double2::Load(s2 + k + 2) - Double2::Load(a1 + k + 2) * v1;
-        (-x0 - Double2::Load(a2 + k) * v0).Store(s2 + k);
-        (-x1 - Double2::Load(a2 + k + 2) * v1).Store(s2 + k + 2);
-        n0.Store(s1 + k);
-        n1.Store(s1 + k + 2);
-        v0.Store(y + k);
-        v1.Store(y + k + 2);
-        *reinterpret_cast<Float4*>(pullState + k) = Float4 {
-            static_cast<float>(n0[0]), static_cast<float>(n0[1]),
-            static_cast<float>(n1[0]), static_cast<float>(n1[1])
-        };
-    }
-#else
-    for (int k = 0; k < count; ++k)
-    {
-        const double x = b0[k] * drive[k];
-        y[k] = x + s1[k];
-        const double next = s2[k] - a1[k] * y[k];
-        s2[k] = -x - a2[k] * y[k];
-        s1[k] = next;
-        pullState[k] = static_cast<float>(next);
+        const auto out = advance(k);
+        out.low.Store(y + k);
+        out.high.Store(y + k + 2);
     }
 #endif
 #if defined(ACUKOTO_ENERGY_DIAGNOSTICS)
