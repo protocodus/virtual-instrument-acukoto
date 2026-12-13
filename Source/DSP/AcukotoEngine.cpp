@@ -1397,7 +1397,9 @@ void runModes(ModeBank& bank, const BarVector& force, StrikeDrive& strike, doubl
 // of the bank's instructions.
 typedef double WideAvx __attribute__((vector_size(32), aligned(8), may_alias));
 typedef float NarrowAvx __attribute__((vector_size(16), aligned(4), may_alias));
-__attribute__((always_inline, target("avx2"))) inline WideAvx widenAvx(NarrowAvx f) noexcept
+// Both kernels call this helper. Keep its requirements at the lower
+// target even when Clang enables FMA for the whole translation unit.
+ACUKOTO_TARGET_AVX2_NO_FMA ACUKOTO_FORCE_INLINE WideAvx widenAvx(NarrowAvx f) noexcept
 {
 #if defined(__clang__)
     return __builtin_convertvector(f, WideAvx);
