@@ -4401,9 +4401,7 @@ void AcukotoEngine::applyPitch(int string, int extensionKey) noexcept
     voice.glidePerEnergy = pitch.glidePerEnergy;
     // The new round trip's window over the squares already held.
     voice.roundTrip = pitch.roundTrip;
-    voice.squaresSum = 0.0;
-    for (int k = 1; k <= voice.roundTrip; ++k)
-        voice.squaresSum += voice.squares[static_cast<std::size_t>((voice.squaresIndex - k) & (delayCapacity - 1))];
+    voice.squaresSum = History::EnergySum(voice.squares.data(), voice.squaresIndex, voice.roundTrip);
     voice.energy = voice.squaresSum / voice.roundTrip;
     voice.normal.apply(pitch.planes[0]);
     voice.parallel.apply(pitch.planes[1]);
@@ -5417,9 +5415,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
     // in each plane; the flexible-triangle energy is retained as a negligible
     // approximation at koto stiffnesses B <= 5e-4) and the bend. The wave is
     // laid over that period, so its first round trip meets its own return.
-    double releasedEnergy = 0.0;
-    for (int k = 1; k <= voice.roundTrip; ++k)
-        releasedEnergy += voice.squares[static_cast<std::size_t>((voice.squaresIndex - k) & (delayCapacity - 1))];
+    double releasedEnergy = History::EnergySum(voice.squares.data(), voice.squaresIndex, voice.roundTrip);
     releasedEnergy /= voice.roundTrip;
     const double length = voice.length;
     const double frequency = voice.frequency;
@@ -5542,9 +5538,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
             preload[voice.tipCoordinate()] += heldForce;
         }
     }
-    voice.squaresSum = 0.0;
-    for (int k = 1; k <= voice.roundTrip; ++k)
-        voice.squaresSum += voice.squares[static_cast<std::size_t>((voice.squaresIndex - k) & (delayCapacity - 1))];
+    voice.squaresSum = History::EnergySum(voice.squares.data(), voice.squaresIndex, voice.roundTrip);
     voice.energy = voice.squaresSum / voice.roundTrip;
     ModeBank& bank = s.bank;
     const auto c0 = static_cast<std::size_t>(voice.ji);
@@ -5805,19 +5799,8 @@ ACUKOTO_NOINLINE void AcukotoEngine::runControlTick() noexcept
         // The mean follows the period the bend and the glide set.
         const int roundTrip = std::clamp(nearestInt(sampleRate_ / (voice.frequency * ratio)),
                                          1, voice.longestRoundTrip);
-        while (voice.roundTrip < roundTrip)
-        {
-            ++voice.roundTrip;
-            voice.squaresSum += voice.squares[static_cast<std::size_t>((voice.squaresIndex - voice.roundTrip)
-                                                                       & (delayCapacity - 1))];
-        }
-        while (voice.roundTrip > roundTrip)
-        {
-            voice.squaresSum = std::max(0.0, voice.squaresSum
-                - voice.squares[static_cast<std::size_t>((voice.squaresIndex - voice.roundTrip)
-                                                         & (delayCapacity - 1))]);
-            --voice.roundTrip;
-        }
+        History::ResizeEnergyWindow(voice.squares.data(), voice.squaresIndex, roundTrip,
+                                    voice.roundTrip, voice.squaresSum);
     }
 }
 
@@ -5884,12 +5867,8 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
             // The loop's mean squared velocity over a round trip; both
             // directions' slopes count, hence the factor in glidePerEnergy.
             const float square = ringSquare(vn * vn + vp * vp);
-            float& slot = voice.squares[static_cast<std::size_t>(voice.squaresIndex)];
-            const float leaving = voice.squares[static_cast<std::size_t>((voice.squaresIndex - voice.roundTrip)
-                                                                         & (delayCapacity - 1))];
-            voice.squaresSum = std::max(0.0, voice.squaresSum + static_cast<double>(square) - leaving);
-            slot = square;
-            voice.squaresIndex = (voice.squaresIndex + 1) & (delayCapacity - 1);
+            History::PushEnergy(voice.squares.data(), voice.squaresIndex, voice.roundTrip,
+                                voice.squaresSum, square);
         }
 
         ModeBank& bank = s.bank;
