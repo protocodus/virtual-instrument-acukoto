@@ -1,6 +1,7 @@
 #include "AcukotoEngine.h"
 #include "ProtocodusDSP/Control/Smoother.h"
 #include "ProtocodusDSP/Filters/StringDispersion.h"
+#include "ProtocodusDSP/Filters/StringFilterResponse.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Filters/WaveguideLine.h"
@@ -327,13 +328,6 @@ DispersionDesign designDispersion(double fundamental, double inharmonicity, doub
         fundamental, inharmonicity, sampleRate, options, refine);
 }
 
-Complex lossSectionResponse(const LossSectionDesign& s, double omega) noexcept
-{
-    const Complex z1 = dspMath::ExpI(-omega);
-    const Complex z2 = z1 * z1;
-    return (s.gain + s.n1 * z1 + s.n2 * z2) / (1.0 + s.a1 * z1 + s.a2 * z2);
-}
-
 #if defined(__clang__) || defined(__GNUC__)
 #define ACUKOTO_FORCE_INLINE __attribute__((always_inline)) inline
 #define ACUKOTO_NOINLINE __attribute__((noinline))
@@ -513,14 +507,9 @@ struct LoopDesign
     // the Thiran section, at omega (rad/sample).
     double filterLag(double omega) const noexcept
     {
-        double lag = 0.0;
-        for (int stage = 0; stage < dispersionStages; ++stage)
-            lag += allpassLag(1, dispersion, 0.0, omega);
-        for (int k = 0; k < dispersionPairs; ++k)
-            lag += allpassLag(2, pair[static_cast<std::size_t>(k)][0], pair[static_cast<std::size_t>(k)][1], omega);
-        lag -= dspMath::Arg(lossSectionResponse(constantDesign, omega));
-        lag -= dspMath::Arg(lossSectionResponse(bendingDesign, omega));
-        return lag;
+        using namespace protocodus::dsp::filters;
+        return StringFilterResponse(omega).Lag<StringAllpassPhase::Denominator>(
+            dispersionStages, dispersion, dispersionPairs, pair, constantDesign, bendingDesign);
     }
 };
 
@@ -4078,8 +4067,8 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
             const double fundamentalDecay = airDecay + viscousDecay + pi * frequency * constantLoss
                                           + bendingLossRate(1.0, inharmonicity, bendingLoss, frequency);
             const double omega0 = 2.0 * pi * frequency / fs;
-            const double sectionsAtFundamental = dspMath::Abs(lossSectionResponse(constantDesign, omega0))
-                                               * dspMath::Abs(lossSectionResponse(bendingDesign, omega0));
+            const double sectionsAtFundamental = protocodus::dsp::filters::StringFilterResponse(omega0)
+                .Gain(constantDesign, bendingDesign);
             // The sections pass DC whole and lose more at every partial than
             // at the fundamental, so the loop's gain alone is its gain at
             // DC: kept under 1 so the loop stays passive, a bound that
@@ -4275,7 +4264,8 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
             {
                 const double omega = omega0 * bendRatios[k];
                 const double lead = bends ? reflectionLead(omega * fs / (2.0 * pi)) : lead0;
-                const LineTuning tuning { omega, loop.filterLag(omega), lead, firstOrderDelayCutoff };
+                const double filter = bendRatios[k] == 1.0 ? rest.filterLag : loop.filterLag(omega);
+                const LineTuning tuning { omega, filter, lead, firstOrderDelayCutoff };
                 loop.lagCycles[k] = (tuning.Lag(loop.restLineDelay, allpassLag)
                                      - omega * loop.restLineDelay) / (2.0 * pi);
                 const double estimated = (1.0 - loop.lagCycles[k]) * loop.loopDelay / bendRatios[k];
