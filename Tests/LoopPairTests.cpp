@@ -226,18 +226,18 @@ void stableShortDelays()
 }
 }
 
-// floorInt and nearestInt stand in for std::floor and std::lround where the
-// instrument plays; they must give the library's integers, at the halves,
-// either side of them and of every whole number, and at both signs.
+// The waveguide tap uses FloorToInt and the engine uses nearestInt.
+// Check both against the standard library at half and whole numbers,
+// on either side of each boundary and at both signs.
 void libraryIntegers()
 {
     const auto same = [] (double x)
     {
-        if (acukoto::floorInt(x) != static_cast<int>(std::floor(x))
+        if (protocodus::dsp::math::FloorToInt(x) != static_cast<int>(std::floor(x))
             || acukoto::nearestInt(x) != static_cast<int>(std::lround(x)))
         {
             ++failures;
-            std::fprintf(stderr, "FAIL integer of %.17g: floor %d, nearest %d\n", x, acukoto::floorInt(x),
+            std::fprintf(stderr, "FAIL integer of %.17g: floor %d, nearest %d\n", x, protocodus::dsp::math::FloorToInt(x),
                          acukoto::nearestInt(x));
         }
     };

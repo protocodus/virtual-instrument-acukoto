@@ -1,6 +1,7 @@
 #include "AcukotoEngine.h"
 #include "ProtocodusDSP/Control/Smoother.h"
 #include "ProtocodusDSP/Filters/StringDispersion.h"
+#include "ProtocodusDSP/Filters/StringFilterResponse.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Filters/WaveguideLine.h"
@@ -244,6 +245,8 @@ constexpr double keyPress(int step, double cents) noexcept
 // note but overran the excitation buffer on a lowered one. Fixed storage
 // keeps every supported bend allocation-free rather than flattening its pitch.
 constexpr int delayCapacity = 16384;
+using History = protocodus::dsp::filters::WaveguideHistory<delayCapacity>;
+using LineTuning = protocodus::dsp::filters::WaveguideLineTuning;
 // The keys of a piano, A0 to C8: from the lowest string up every one sounds at
 // its own pitch (AcukotoEngine::noteOn, State::extension); the twelve under it
 // are a hand striking the body (AcukotoStrikes.h), those further down play techniques.
@@ -265,6 +268,7 @@ constexpr int dispersionPairs = 4;
 // fundamental's (airRoot, see setInstrument).
 
 using LossSectionDesign = protocodus::dsp::filters::LossSectionDesign;
+
 
 inline double bendingLossRate(double partial, double inharmonicity, double factor,
                               double fundamental) noexcept
@@ -301,30 +305,29 @@ double allpassLag(int order, double c1, double c2, double omega) noexcept
 // 21st fell 10 to 95 cents flat. Where partials past the 12th fall below
 // 5 kHz (strings under about 417 Hz), two to four second-order sections are
 // fitted with the first-order coefficient to every one of them
-// (refineDispersion).
+// (designDispersion).
 using DispersionDesign = protocodus::dsp::filters::StringDispersionDesign;
+static_assert(dispersionPairs == DispersionDesign::maxPairs);
 
+// Two sections start near 1.25 and 2.5 kHz, 800 Hz wide, and fit a koto
+// string's partials below 5 kHz within 2 cents when two sections suffice.
+// Where a partial still lands more than 2 cents from the stiff-string law,
+// a section is added at 3 kHz, 800 Hz wide, and the Levenberg-Marquardt fit
+// resumes from where the last one settled, up to four sections (resuming
+// keeps the upper sections from collapsing toward 0 Hz). The refined design
+// is kept only where it beats the first-order one.
 DispersionDesign designDispersion(double fundamental, double inharmonicity, double sampleRate,
                                   bool refine = true) noexcept
 {
+    // Reserve eight samples for the Thiran section and loss filters.
+    // Project positive proposals to zero to keep the upper partials from flattening.
     const protocodus::dsp::filters::StringDispersionOptions options {
-        maxDispersionStages,
-        8.0,
-        std::min(5000.0, 0.2 * sampleRate),
-        800.0,
-        { 1250.0, 2500.0, 3000.0, 3000.0 },
-        protocodus::dsp::filters::DispersionBoundary::ClampToZero,
-        2.0
+        maxDispersionStages, 8.0, std::min(5000.0, 0.2 * sampleRate),
+        800.0, { 1250.0, 2500.0, 3000.0, 3000.0 },
+        protocodus::dsp::filters::DispersionBoundary::ClampToZero, 2.0
     };
     return protocodus::dsp::filters::DesignStringDispersion(
         fundamental, inharmonicity, sampleRate, options, refine);
-}
-
-Complex lossSectionResponse(const LossSectionDesign& s, double omega) noexcept
-{
-    const Complex z1 = dspMath::ExpI(-omega);
-    const Complex z2 = z1 * z1;
-    return (s.gain + s.n1 * z1 + s.n2 * z2) / (1.0 + s.a1 * z1 + s.a2 * z2);
 }
 
 #if defined(__clang__) || defined(__GNUC__)
@@ -359,10 +362,6 @@ inline bool fastFinite(double x) noexcept { return protocodus::dsp::math::IsFini
 // (Aculele d6c184b, Aculyre 61889b1). A value less its whole part is exact,
 // so these are the library's integers for every such value
 // (Acukoto.LoopPair); adding a half first would round 0.5 - 2^-54 up.
-[[maybe_unused]] ACUKOTO_FORCE_INLINE int floorInt(double x) noexcept
-{
-    return dspMath::FloorToInt(x);
-}
 ACUKOTO_FORCE_INLINE int ceilInt(double x) noexcept
 {
     return dspMath::CeilToInt(x);
@@ -510,25 +509,11 @@ struct LoopDesign
     // the Thiran section, at omega (rad/sample).
     double filterLag(double omega) const noexcept
     {
-        double lag = 0.0;
-        for (int stage = 0; stage < dispersionStages; ++stage)
-            lag += allpassLag(1, dispersion, 0.0, omega);
-        for (int k = 0; k < dispersionPairs; ++k)
-            lag += allpassLag(2, pair[static_cast<std::size_t>(k)][0], pair[static_cast<std::size_t>(k)][1], omega);
-        lag -= dspMath::Arg(lossSectionResponse(constantDesign, omega));
-        lag -= dspMath::Arg(lossSectionResponse(bendingDesign, omega));
-        return lag;
+        using namespace protocodus::dsp::filters;
+        return StringFilterResponse(omega).Lag<StringAllpassPhase::Denominator>(
+            dispersionStages, dispersion, dispersionPairs, pair, constantDesign, bendingDesign);
     }
 };
-
-// Zeroes `count` slots of a ring from `start` on (any integer: it wraps). The
-// rings are megabytes and a clear runs inside an audio block, so each one
-// zeroes only what can still be read, with the reason beside it.
-template <std::size_t Capacity>
-void clearRing(std::array<float, Capacity>& ring, int start, int count) noexcept
-{
-    protocodus::dsp::filters::WaveguideHistory<static_cast<int>(Capacity)>::ClearSpan(ring.data(), start, count);
-}
 
 // One polarisation of one stretch of a string: the round trip from the
 // bridge (the ji) to the stretch's fixed end (the ryukaku or the unkaku) and
@@ -605,11 +590,9 @@ struct Loop
     // the cursor (pluck and runScrapes raise pendingAhead over what they
     // add; what a tsume stops is only scaled), and each sample's read zeroes
     // its slot as the cursor passes, so the rest of the ring is zero already.
-    void silence() noexcept
+    void silence(bool rewind = false) noexcept
     {
-        clearRing(line, write - reach(), reach());
-        clearRing(pending, write, pendingAhead);
-        pendingAhead = 0;
+        History::Clear(line.data(), pending.data(), write, pendingAhead, reach(), rewind);
         tx1 = tx2 = ty1 = ty2 = last = 0.0;
         dispersionState.fill(0.0);
         pairState = {};
@@ -620,14 +603,8 @@ struct Loop
 
     void reset() noexcept
     {
-        // Back to where prepare() leaves the line, so a reset plays as a
-        // fresh instance does, sample for sample. What is still to arrive
-        // lies ahead of the old cursor and is cleared there; silence() then
-        // clears the line behind the new one.
-        clearRing(pending, write, pendingAhead);
-        pendingAhead = 0;
-        write = 0;
-        silence();
+        // Discard pending arrivals at the old cursor before rewinding.
+        silence(true);
         muteCoefficient = muteDelay = 0.0;
         damping = dampingTarget = 1.0;
         dampingStep = 0.0;
@@ -782,21 +759,9 @@ struct Loop
             a.damping = b.damping = damping;
             a.dampingStep = b.dampingStep = step;
         }
-        Double2 arriving = Double2::Splat(0.0);
-        if (a.pendingAhead > 0)
-        {
-            --a.pendingAhead;
-            float& slot = a.pending[static_cast<std::size_t>(write)];
-            arriving.v[0] = static_cast<double>(slot);
-            slot = 0.0f;
-        }
-        if (b.pendingAhead > 0)
-        {
-            --b.pendingAhead;
-            float& slot = b.pending[static_cast<std::size_t>(write)];
-            arriving.v[1] = static_cast<double>(slot);
-            slot = 0.0f;
-        }
+        const Double2 arriving = Double2::Of(
+            History::Consume(a.pending.data(), write, a.pendingAhead),
+            History::Consume(b.pending.data(), write, b.pendingAhead));
         const Double2 g = Double2::Splat(a.gain);
         const Double2 d = Double2::Splat(a.damping);
         y = dspMath::MulAdd(arriving, y * g, d);
@@ -843,14 +808,7 @@ struct Loop
                 dampingStep = 0.0;
             }
         }
-        float arriving = 0.0f;
-        if (pendingAhead > 0)
-        {
-            --pendingAhead;
-            float& slot = pending[static_cast<std::size_t>(write)];
-            arriving = slot;
-            slot = 0.0f;
-        }
+        const float arriving = History::Consume(pending.data(), write, pendingAhead);
         y = y * gain * damping + arriving;
         last = y;
         return y;
@@ -1319,6 +1277,16 @@ void runModes(ModeBank& bank, const BarVector& force, StrikeDrive& strike, doubl
     double* s2 = bank.s2.data();
     float* pullState = bank.pullState.data();
     double* y = bank.y.data();
+    // Scale each mode once after summing all bar and strike forces.
+    const auto advance = [&](int k) noexcept
+    {
+        const auto d = dspMath::Float4::Load(drive + k);
+        using protocodus::dsp::modal::ModeProducts;
+        return protocodus::dsp::modal::AdvanceModes4<ModeProducts::Separate>(
+            Double2::Load(b0 + k) * dspMath::WidenLow(d),
+            Double2::Load(b0 + k + 2) * dspMath::WidenHigh(d),
+            a1 + k, a2 + k, s1 + k, s2 + k, pullState + k);
+    };
 #if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
     Double2 l0 = Double2::Splat(0.0), l1 = Double2::Splat(0.0), l2 = Double2::Splat(0.0), l3 = Double2::Splat(0.0);
     Double2 r0 = Double2::Splat(0.0), r1 = Double2::Splat(0.0), r2 = Double2::Splat(0.0), r3 = Double2::Splat(0.0);
@@ -1336,32 +1304,25 @@ void runModes(ModeBank& bank, const BarVector& force, StrikeDrive& strike, doubl
     const auto stepHalf = [&] (int k, Double2& la, Double2& lb, Double2& ra, Double2& rb,
                                Double2& lqa, Double2& lqb, Double2& rqa, Double2& rqb) __attribute__((always_inline)) noexcept
     {
-        const Float4 d4 = *reinterpret_cast<const Float4*>(drive + k);
-        const Double2 d0 = Double2::Of(static_cast<double>(d4[0]), static_cast<double>(d4[1]));
-        const Double2 d1 = Double2::Of(static_cast<double>(d4[2]), static_cast<double>(d4[3]));
-        const Double2 x0 = Double2::Load(b0 + k) * d0;
-        const Double2 x1 = Double2::Load(b0 + k + 2) * d1;
-        const auto advanced = protocodus::dsp::modal::AdvanceModes4<protocodus::dsp::modal::ModeProducts::Separate>(
-            x0, x1, a1 + k, a2 + k, s1 + k, s2 + k, pullState + k);
-        const Double2 v0 = advanced.low;
-        const Double2 v1 = advanced.high;
+        const auto out = advance(k);
+        const Double2 v0 = out.low, v1 = out.high;
         if (needY)
         {
             v0.Store(y + k);
             v1.Store(y + k + 2);
         }
-        const Float4 wl = *reinterpret_cast<const Float4*>(wL + k);
-        const Float4 wr = *reinterpret_cast<const Float4*>(wR + k);
-        const Float4 wlq = *reinterpret_cast<const Float4*>(wLQ + k);
-        const Float4 wrq = *reinterpret_cast<const Float4*>(wRQ + k);
-        la += Double2::Of(static_cast<double>(wl[0]), static_cast<double>(wl[1])) * v0;
-        lb += Double2::Of(static_cast<double>(wl[2]), static_cast<double>(wl[3])) * v1;
-        ra += Double2::Of(static_cast<double>(wr[0]), static_cast<double>(wr[1])) * v0;
-        rb += Double2::Of(static_cast<double>(wr[2]), static_cast<double>(wr[3])) * v1;
-        lqa += Double2::Of(static_cast<double>(wlq[0]), static_cast<double>(wlq[1])) * v0;
-        lqb += Double2::Of(static_cast<double>(wlq[2]), static_cast<double>(wlq[3])) * v1;
-        rqa += Double2::Of(static_cast<double>(wrq[0]), static_cast<double>(wrq[1])) * v0;
-        rqb += Double2::Of(static_cast<double>(wrq[2]), static_cast<double>(wrq[3])) * v1;
+        const auto wl = dspMath::Float4::Load(wL + k);
+        const auto wr = dspMath::Float4::Load(wR + k);
+        const auto wlq = dspMath::Float4::Load(wLQ + k);
+        const auto wrq = dspMath::Float4::Load(wRQ + k);
+        la += dspMath::WidenLow(wl) * v0;
+        lb += dspMath::WidenHigh(wl) * v1;
+        ra += dspMath::WidenLow(wr) * v0;
+        rb += dspMath::WidenHigh(wr) * v1;
+        lqa += dspMath::WidenLow(wlq) * v0;
+        lqb += dspMath::WidenHigh(wlq) * v1;
+        rqa += dspMath::WidenLow(wrq) * v0;
+        rqb += dspMath::WidenHigh(wrq) * v1;
     };
     for (int group = 0; group < count; group += ModeBank::lanes)
     {
@@ -1376,38 +1337,12 @@ void runModes(ModeBank& bank, const BarVector& force, StrikeDrive& strike, doubl
     right = sr[0] + sr[1];
     leftQuadrature = slq[0] + slq[1];
     rightQuadrature = srq[0] + srq[1];
-#elif defined(__clang__) || defined(__GNUC__)
+#else
     for (int k = 0; k < count; k += 4)
     {
-        const Float4 d4 = *reinterpret_cast<const Float4*>(drive + k);
-        const Double2 d0 = Double2::Of(static_cast<double>(d4[0]), static_cast<double>(d4[1]));
-        const Double2 d1 = Double2::Of(static_cast<double>(d4[2]), static_cast<double>(d4[3]));
-        const Double2 x0 = Double2::Load(b0 + k) * d0;
-        const Double2 x1 = Double2::Load(b0 + k + 2) * d1;
-        const Double2 v0 = x0 + Double2::Load(s1 + k);
-        const Double2 v1 = x1 + Double2::Load(s1 + k + 2);
-        const Double2 n0 = Double2::Load(s2 + k) - Double2::Load(a1 + k) * v0;
-        const Double2 n1 = Double2::Load(s2 + k + 2) - Double2::Load(a1 + k + 2) * v1;
-        (-x0 - Double2::Load(a2 + k) * v0).Store(s2 + k);
-        (-x1 - Double2::Load(a2 + k + 2) * v1).Store(s2 + k + 2);
-        n0.Store(s1 + k);
-        n1.Store(s1 + k + 2);
-        v0.Store(y + k);
-        v1.Store(y + k + 2);
-        *reinterpret_cast<Float4*>(pullState + k) = Float4 {
-            static_cast<float>(n0[0]), static_cast<float>(n0[1]),
-            static_cast<float>(n1[0]), static_cast<float>(n1[1])
-        };
-    }
-#else
-    for (int k = 0; k < count; ++k)
-    {
-        const double x = b0[k] * drive[k];
-        y[k] = x + s1[k];
-        const double next = s2[k] - a1[k] * y[k];
-        s2[k] = -x - a2[k] * y[k];
-        s1[k] = next;
-        pullState[k] = static_cast<float>(next);
+        const auto out = advance(k);
+        out.low.Store(y + k);
+        out.high.Store(y + k + 2);
     }
 #endif
 #if defined(ACUKOTO_ENERGY_DIAGNOSTICS)
@@ -1462,7 +1397,9 @@ void runModes(ModeBank& bank, const BarVector& force, StrikeDrive& strike, doubl
 // of the bank's instructions.
 typedef double WideAvx __attribute__((vector_size(32), aligned(8), may_alias));
 typedef float NarrowAvx __attribute__((vector_size(16), aligned(4), may_alias));
-__attribute__((always_inline, target("avx2"))) inline WideAvx widenAvx(NarrowAvx f) noexcept
+// Both kernels call this helper. Keep its requirements at the lower
+// target even when Clang enables FMA for the whole translation unit.
+ACUKOTO_TARGET_AVX2_NO_FMA ACUKOTO_FORCE_INLINE WideAvx widenAvx(NarrowAvx f) noexcept
 {
 #if defined(__clang__)
     return __builtin_convertvector(f, WideAvx);
@@ -1796,15 +1733,14 @@ __attribute__((target("avx2,fma"))) void runModesFma(ModeBank& bank, const BarVe
 #endif
 
 using BarMatrix = protocodus::dsp::modal::BridgeMatrix<barCoordinates>;
-using protocodus::dsp::modal::BridgeProducts;
 using protocodus::dsp::modal::BridgeSimd;
-using Random = protocodus::dsp::math::BoxMullerNoise;
+constexpr auto barProducts = protocodus::dsp::modal::BridgeProducts::Separate;
 
-template <typename T, std::size_t N>
-std::array<std::array<T, N>, N> inverse(std::array<std::array<T, N>, N> a) noexcept
-{
-    return protocodus::dsp::math::Inverse(a);
-}
+// Standard normal (Box-Muller), cut at three deviations. Preserved over
+// Ziggurat because AcukotoPresets/KeyTouches/Strikes touch tables are
+// calibrated to Box-Muller's mapping; libm-free FastMath Log/Cos shifts draws
+// only by ULPs (Acukoto.Levels stays within 0.01 dB).
+using Random = dspMath::BoxMullerNoise;
 
 // The walls' mode damping: paulownia's own Q across the grain, 60, the lower
 // of the two Coaldrake measured (JASA 148 (2020) 3153, Table I; 140 along
@@ -3646,7 +3582,7 @@ struct AcukotoEngine::State
 
         void clearSquares() noexcept
         {
-            clearRing(squares, squaresIndex - longestRoundTrip, longestRoundTrip);
+            History::ClearSpan(squares.data(), squaresIndex - longestRoundTrip, longestRoundTrip);
             squaresSum = 0.0;
         }
 
@@ -3828,7 +3764,7 @@ struct AcukotoEngine::State
     // mobility Y0 of the modes, which hold each ji's own mass and feet, the
     // strings' generalized impedance Zg (both stretches of every string; it
     // is diagonal, kept as its diagonal) and solve = (I + Y0 Zg)^-1. The
-    // two matrices are kept transposed for BarMatrix::transposeApply.
+    // two matrices are kept transposed for BarMatrix::ApplyColumns.
     BarVector stringImpedance {};
     BarMatrix immediateMobilityTransposed {};
     BarMatrix solveTransposed {};
@@ -4028,8 +3964,8 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
             const double fundamentalDecay = airDecay + viscousDecay + pi * frequency * constantLoss
                                           + bendingLossRate(1.0, inharmonicity, bendingLoss, frequency);
             const double omega0 = 2.0 * pi * frequency / fs;
-            const double sectionsAtFundamental = dspMath::Abs(lossSectionResponse(constantDesign, omega0))
-                                               * dspMath::Abs(lossSectionResponse(bendingDesign, omega0));
+            const double sectionsAtFundamental = protocodus::dsp::filters::StringFilterResponse(omega0)
+                .Gain(constantDesign, bendingDesign);
             // The sections pass DC whole and lose more at every partial than
             // at the fundamental, so the loop's gain alone is its gain at
             // DC: kept under 1 so the loop stays passive, a bound that
@@ -4137,8 +4073,7 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
     }
     for (std::size_t i = 0; i < barCoordinates; ++i)
         s.stringImpedance[i] = zg.m[i][i];
-    const BarMatrix solve = y0m.LoadedInverse(zg);
-    s.solveTransposed = solve.Transposed();
+    s.solveTransposed = y0m.LoadedInverse(zg).Transposed();
 
     // ---- Tuning: each port's reflection phase from the continuous model --
     // Each stretch's loop, both planes, sees the ji loaded by every other
@@ -4204,7 +4139,7 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
                             const double others = zg.m[j][j] - (j == port ? voice.impedance : 0.0);
                             system[i][j] = (i == j ? 1.0 : 0.0) + mobility[i][j] * others;
                         }
-                    const auto inverted = inverse(system);
+                    const auto inverted = dspMath::Inverse(system);
                     Complex admittance = 0.0;
                     for (std::size_t k = 0; k < barCoordinates; ++k)
                         admittance += inverted[port][k] * mobility[k][port];
@@ -4216,40 +4151,33 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
             };
             const double omega0 = 2.0 * pi * f0 / fs;
             const double lead0 = reflectionLead(f0);
-            for (int plane = 0; plane < 2; ++plane)
-            {
-                LoopDesign& loop = planes[static_cast<std::size_t>(plane)];
-                const protocodus::dsp::filters::WaveguideLineTuning tuning {
-                    omega0, loop.filterLag(omega0), lead0, firstOrderDelayCutoff
-                };
-                const double lower = tuning.Lag(6.0, allpassLag) < 2.0 * pi ? 6.0 : minimumLineDelay;
-                const double upper = delayCapacity - 16.0;
-                loop.restLineDelay = tuning.Solve(lower, upper, allpassLag);
-            }
+            // Both planes have the same loss and dispersion filters and use
+            // the mean reflection lead. Solve one line for the pair.
+            LoopDesign& loop = planes[0];
+            const LineTuning rest { omega0, loop.filterLag(omega0), lead0, firstOrderDelayCutoff };
+            const double lower = rest.Lag(6.0, allpassLag) < 2.0 * pi ? 6.0 : minimumLineDelay;
+            loop.restLineDelay = rest.Solve(lower, delayCapacity - 16.0, allpassLag);
             for (std::size_t k = 0; k < bendRatios.size(); ++k)
             {
                 const double omega = omega0 * bendRatios[k];
                 const double lead = bends ? reflectionLead(omega * fs / (2.0 * pi)) : lead0;
-                for (int plane = 0; plane < 2; ++plane)
+                const double filter = bendRatios[k] == 1.0 ? rest.filterLag : loop.filterLag(omega);
+                const LineTuning tuning { omega, filter, lead, firstOrderDelayCutoff };
+                loop.lagCycles[k] = (tuning.Lag(loop.restLineDelay, allpassLag)
+                                     - omega * loop.restLineDelay) / (2.0 * pi);
+                const double estimated = (1.0 - loop.lagCycles[k]) * loop.loopDelay / bendRatios[k];
+                if (estimated < 8.0
+                    && tuning.Lag(8.0, allpassLag) >= 2.0 * pi)
                 {
-                    LoopDesign& loop = planes[static_cast<std::size_t>(plane)];
-                    const protocodus::dsp::filters::WaveguideLineTuning tuning {
-                        omega, loop.filterLag(omega), lead, firstOrderDelayCutoff
-                    };
-                    loop.lagCycles[k] = (tuning.Lag(loop.restLineDelay, allpassLag)
-                                         - omega * loop.restLineDelay) / (2.0 * pi);
-                    const double estimated = (1.0 - loop.lagCycles[k]) * loop.loopDelay / bendRatios[k];
-                    if (estimated < 8.0
-                        && tuning.Lag(8.0, allpassLag) >= 2.0 * pi)
-                    {
-                        // Near Nyquist the interpolator's phase depends strongly
-                        // on its own fractional delay. Solve that actual section,
-                        // rather than scaling the phase measured at the rest tap.
-                        const double line = tuning.Solve(minimumLineDelay, 8.0, allpassLag);
-                        loop.lagCycles[k] = 1.0 - line * bendRatios[k] / loop.loopDelay;
-                    }
+                    // Near Nyquist the interpolator's phase depends strongly
+                    // on its own fractional delay. Solve that actual section,
+                    // rather than scaling the phase measured at the rest tap.
+                    const double line = tuning.Solve(minimumLineDelay, 8.0, allpassLag);
+                    loop.lagCycles[k] = 1.0 - line * bendRatios[k] / loop.loopDelay;
                 }
             }
+            planes[1].restLineDelay = loop.restLineDelay;
+            planes[1].lagCycles = loop.lagCycles;
         };
         tune(voice.pitch.planes, true);
         tune(voice.left, true);
@@ -4419,9 +4347,7 @@ void AcukotoEngine::applyPitch(int string, int extensionKey) noexcept
     voice.glidePerEnergy = pitch.glidePerEnergy;
     // The new round trip's window over the squares already held.
     voice.roundTrip = pitch.roundTrip;
-    voice.squaresSum = 0.0;
-    for (int k = 1; k <= voice.roundTrip; ++k)
-        voice.squaresSum += voice.squares[static_cast<std::size_t>((voice.squaresIndex - k) & (delayCapacity - 1))];
+    voice.squaresSum = History::EnergySum(voice.squares.data(), voice.squaresIndex, voice.roundTrip);
     voice.energy = voice.squaresSum / voice.roundTrip;
     voice.normal.apply(pitch.planes[0]);
     voice.parallel.apply(pitch.planes[1]);
@@ -5435,9 +5361,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
     // in each plane; the flexible-triangle energy is retained as a negligible
     // approximation at koto stiffnesses B <= 5e-4) and the bend. The wave is
     // laid over that period, so its first round trip meets its own return.
-    double releasedEnergy = 0.0;
-    for (int k = 1; k <= voice.roundTrip; ++k)
-        releasedEnergy += voice.squares[static_cast<std::size_t>((voice.squaresIndex - k) & (delayCapacity - 1))];
+    double releasedEnergy = History::EnergySum(voice.squares.data(), voice.squaresIndex, voice.roundTrip);
     releasedEnergy /= voice.roundTrip;
     const double length = voice.length;
     const double frequency = voice.frequency;
@@ -5541,26 +5465,15 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
             mean += smoothed;
         }
         mean /= count;
-        for (int k = 0; k < count; ++k)
-            wave[static_cast<std::size_t>(k)] -= mean;
-        for (int k = 0; k < count; ++k)
-        {
-            const double value = wave[static_cast<std::size_t>(k)];
-            const auto slot = static_cast<std::size_t>((loop.write + k) & (delayCapacity - 1));
-            loop.pending[slot] += static_cast<float>(value);
-            if (!rest && k < voice.roundTrip)
-            {
-                float& square = voice.squares[static_cast<std::size_t>((voice.squaresIndex - voice.roundTrip + k)
-                                                                       & (delayCapacity - 1))];
-                square += ringSquare(value * value);
-            }
-        }
-        loop.pendingAhead = std::max(loop.pendingAhead, count);
+        const double firstSample = History::AddFirstTrip(
+            wave.data(), count, mean, loop.pending.data(), loop.write, loop.pendingAhead,
+            voice.squares.data(), voice.squaresIndex, rest ? 0 : voice.roundTrip,
+            [](double value) { return ringSquare(value * value); });
         // The held force stood on the bridge before the release: the body
         // starts deflected under it, so only what the release changes
         // reaches it, and the top springs back as the wave's mean force
         // falls to zero.
-        const double heldForce = 2.0 * voice.impedance * wave[0];
+        const double heldForce = 2.0 * voice.impedance * firstSample;
         if (plane == 0)
         {
             for (std::size_t c = 0; c < barCoordinates; ++c)
@@ -5571,9 +5484,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
             preload[voice.tipCoordinate()] += heldForce;
         }
     }
-    voice.squaresSum = 0.0;
-    for (int k = 1; k <= voice.roundTrip; ++k)
-        voice.squaresSum += voice.squares[static_cast<std::size_t>((voice.squaresIndex - k) & (delayCapacity - 1))];
+    voice.squaresSum = History::EnergySum(voice.squares.data(), voice.squaresIndex, voice.roundTrip);
     voice.energy = voice.squaresSum / voice.roundTrip;
     ModeBank& bank = s.bank;
     const auto c0 = static_cast<std::size_t>(voice.ji);
@@ -5834,19 +5745,8 @@ ACUKOTO_NOINLINE void AcukotoEngine::runControlTick() noexcept
         // The mean follows the period the bend and the glide set.
         const int roundTrip = std::clamp(nearestInt(sampleRate_ / (voice.frequency * ratio)),
                                          1, voice.longestRoundTrip);
-        while (voice.roundTrip < roundTrip)
-        {
-            ++voice.roundTrip;
-            voice.squaresSum += voice.squares[static_cast<std::size_t>((voice.squaresIndex - voice.roundTrip)
-                                                                       & (delayCapacity - 1))];
-        }
-        while (voice.roundTrip > roundTrip)
-        {
-            voice.squaresSum = std::max(0.0, voice.squaresSum
-                - voice.squares[static_cast<std::size_t>((voice.squaresIndex - voice.roundTrip)
-                                                         & (delayCapacity - 1))]);
-            --voice.roundTrip;
-        }
+        History::ResizeEnergyWindow(voice.squares.data(), voice.squaresIndex, roundTrip,
+                                    voice.roundTrip, voice.squaresSum);
     }
 }
 
@@ -5913,12 +5813,8 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
             // The loop's mean squared velocity over a round trip; both
             // directions' slopes count, hence the factor in glidePerEnergy.
             const float square = ringSquare(vn * vn + vp * vp);
-            float& slot = voice.squares[static_cast<std::size_t>(voice.squaresIndex)];
-            const float leaving = voice.squares[static_cast<std::size_t>((voice.squaresIndex - voice.roundTrip)
-                                                                         & (delayCapacity - 1))];
-            voice.squaresSum = std::max(0.0, voice.squaresSum + static_cast<double>(square) - leaving);
-            slot = square;
-            voice.squaresIndex = (voice.squaresIndex + 1) & (delayCapacity - 1);
+            History::PushEnergy(voice.squares.data(), voice.squaresIndex, voice.roundTrip,
+                                voice.squaresSum, square);
         }
 
         ModeBank& bank = s.bank;
@@ -5959,7 +5855,7 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
         BarVector rhs = y0.ApplyColumnsDispatch(drive, s.bridgeSimd);
 #else
-        BarVector rhs = y0.ApplyColumns<BridgeProducts::Separate>(drive);
+        BarVector rhs = y0.ApplyColumns<barProducts>(drive);
 #endif
         for (std::size_t i = 0; i < barCoordinates; ++i)
             rhs[i] += past[i];
@@ -5969,7 +5865,7 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
         const BarVector velocity = solve.ApplyColumnsDispatch(rhs, s.bridgeSimd);
 #else
-        const BarVector velocity = solve.ApplyColumns<BridgeProducts::Separate>(rhs);
+        const BarVector velocity = solve.ApplyColumns<barProducts>(rhs);
 #endif
         BarVector plateForce;
         for (std::size_t i = 0; i < barCoordinates; ++i)

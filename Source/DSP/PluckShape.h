@@ -66,7 +66,7 @@ private:
     // under 1.2e-18 of the width, beneath the last place of the chord it is
     // taken from wherever the string is more than 0.004 widths from its
     // end. That skips Exp/Erfc in the flexible far field and avoids underflow;
-    // when bendingWidth_ > 0, PickBendingProfile::Profile::corner() also
+    // when bendingWidth_ > 0, PickBendingProfile::Corner() also
     // evaluates FastMath Exp/Erfc (no libm calls) within 40*width + 12*sigma
     // of each corner (measured stress note-on block: 7.9% -> 9.5% on M1 Max).
     double primitive(double x) const noexcept
