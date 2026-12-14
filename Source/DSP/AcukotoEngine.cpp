@@ -1,12 +1,18 @@
 #include "AcukotoEngine.h"
 #include "ProtocodusDSP/Control/Smoother.h"
+#include "ProtocodusDSP/Filters/StringDispersion.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
+#include "ProtocodusDSP/Filters/WaveguideLine.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/Complex.h"
 #include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/LinearAlgebra.h"
+#include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Modal/BridgeMatrix.h"
+#include "ProtocodusDSP/Modal/ResonatorBlock.h"
 #include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
 #include "AcukotoStrikes.h"
 #include "PluckShape.h"
@@ -260,11 +266,6 @@ constexpr int dispersionPairs = 4;
 
 using LossSectionDesign = protocodus::dsp::filters::LossSectionDesign;
 
-inline double stretchedPartial(double partial, double inharmonicity) noexcept
-{
-    return protocodus::dsp::filters::StretchedPartial(partial, inharmonicity);
-}
-
 inline double bendingLossRate(double partial, double inharmonicity, double factor,
                               double fundamental) noexcept
 {
@@ -301,358 +302,22 @@ double allpassLag(int order, double c1, double c2, double omega) noexcept
 // 5 kHz (strings under about 417 Hz), two to four second-order sections are
 // fitted with the first-order coefficient to every one of them
 // (refineDispersion).
-struct DispersionDesign
-{
-    int stages { 1 };
-    double coefficient { 0.0 };
-    double worstCents { 0.0 };
-    // Second-order sections (c2 + c1 z^-1 + z^-2) / (1 + c1 z^-1 + c2 z^-2),
-    // as { c1, c2 }; `pairs` of them are in use.
-    int pairs { 0 };
-    std::array<std::array<double, 2>, dispersionPairs> pair {};
-};
-
-// A first-order section's phase lag and group delay, (a + z^-1)/(1 + a z^-1).
-double firstOrderLag(double a, double omega) noexcept
-{
-    double s = 0.0, c = 0.0;
-    dspMath::SinCos(omega, s, c);
-    return omega - 2.0 * dspMath::Atan2(a * s, 1.0 + a * c);
-}
-
-double firstOrderGroupDelay(double a, double omega) noexcept
-{
-    return (1.0 - a * a) / (1.0 + 2.0 * a * dspMath::Cos(omega) + a * a);
-}
-
-// The fit's parameters: the first-order coefficient, then each second-order
-// section's pole radius and angle.
-using DispersionFit = std::array<double, 1 + 2 * dispersionPairs>;
-constexpr int maxFittedPartials = 64;
-
-// Each partial's error in cents against the stiff-string law, partials 2 to
-// `partials`, with the line a pure delay tuned to f0; false where the line
-// would be under the 8 samples the Thiran section and the loss filters need.
-bool dispersionErrors(const DispersionFit& fit, int stages, int pairs, double omega1, double inharmonicity,
-                      int partials, std::array<double, maxFittedPartials>& cents) noexcept
-{
-    const auto lag = [&] (double omega)
-    {
-        double total = stages * firstOrderLag(fit[0], omega);
-        for (int k = 0; k < pairs; ++k)
-        {
-            const Complex pole = dspMath::Polar(fit[static_cast<std::size_t>(1 + 2 * k)],
-                                                fit[static_cast<std::size_t>(2 + 2 * k)]);
-            const Complex z1 = dspMath::ExpI(-omega);
-            total += 2.0 * omega + 2.0 * (dspMath::Arg(1.0 - pole * z1) + dspMath::Arg(1.0 - dspMath::Conj(pole) * z1));
-        }
-        return total;
-    };
-    const auto groupDelay = [&] (double omega)
-    {
-        double total = stages * firstOrderGroupDelay(fit[0], omega);
-        for (int k = 0; k < pairs; ++k)
-        {
-            const double r = fit[static_cast<std::size_t>(1 + 2 * k)];
-            const double theta = fit[static_cast<std::size_t>(2 + 2 * k)];
-            total += (1.0 - r * r) / (1.0 - 2.0 * r * dspMath::Cos(omega - theta) + r * r)
-                   + (1.0 - r * r) / (1.0 - 2.0 * r * dspMath::Cos(omega + theta) + r * r);
-        }
-        return total;
-    };
-    const double delay = (2.0 * pi - lag(omega1)) / omega1;
-    if (!(delay >= 8.0))
-        return false;
-    for (int n = 2; n <= partials; ++n)
-    {
-        const double target = omega1 * stretchedPartial(n, inharmonicity);
-        double omega = target;
-        for (int iteration = 0; iteration < 4; ++iteration)
-            omega -= (omega * delay + lag(omega) - 2.0 * pi * n) / (delay + groupDelay(omega));
-        cents[static_cast<std::size_t>(n - 2)] = 1200.0 * dspMath::Log2(omega / target);
-    }
-    return true;
-}
-
-double worstOf(const std::array<double, maxFittedPartials>& cents, int partials) noexcept
-{
-    double worst = 0.0;
-    for (int n = 2; n <= partials; ++n)
-        worst = std::max(worst, dspMath::Abs(cents[static_cast<std::size_t>(n - 2)]));
-    return worst;
-}
-
-// Levenberg-Marquardt on the partials' cents over the first-order
-// coefficient and `pairs` second-order sections, the Jacobian by forward
-// differences, from `fit`, which it leaves where the fit settles and `cents`
-// at that fit's errors; false where `fit` is out of bounds to begin with.
-// The first-order coefficient stays negative, as designDispersion's search
-// keeps it: a positive one delays the upper partials more, flattening them
-// where a stiff string's run sharp. Left free, the gut D4's fit ran it to
-// +0.98 at 88.2 and 96 kHz and stalled 6.8 cents out, so the string kept its
-// first-order design: 2.4 cents out below 5 kHz and its 24th partial 12
-// cents flat, against 0.6 at 48 kHz.
-bool fitSections(DispersionFit& fit, int pairs, int stages, double omega1, double inharmonicity,
-                 int partials, std::array<double, maxFittedPartials>& cents) noexcept
-{
-    const auto valid = [pairs] (const DispersionFit& p)
-    {
-        bool ok = p[0] <= 0.0 && p[0] > -0.98;
-        for (int k = 0; k < pairs; ++k)
-            ok = ok && p[static_cast<std::size_t>(1 + 2 * k)] >= 0.0 && p[static_cast<std::size_t>(1 + 2 * k)] < 0.99
-                 && p[static_cast<std::size_t>(2 + 2 * k)] > 0.0 && p[static_cast<std::size_t>(2 + 2 * k)] < pi;
-        return ok;
-    };
-    const auto cost = [&] (const DispersionFit& p, std::array<double, maxFittedPartials>& e)
-    {
-        if (!valid(p) || !dispersionErrors(p, stages, pairs, omega1, inharmonicity, partials, e))
-            return std::numeric_limits<double>::infinity();
-        double sum = 0.0;
-        for (int n = 2; n <= partials; ++n)
-            sum += e[static_cast<std::size_t>(n - 2)] * e[static_cast<std::size_t>(n - 2)];
-        return sum;
-    };
-    const int parameters = 1 + 2 * pairs;
-    constexpr int maxParameters = 1 + 2 * dispersionPairs;
-    const int residuals = partials - 1;
-    double current = cost(fit, cents);
-    if (!(current < std::numeric_limits<double>::infinity()))
-        return false;
-    double damping = 1.0e-3;
-    std::array<std::array<double, maxFittedPartials>, maxParameters> jacobian {};
-    std::array<double, maxFittedPartials> trial {};
-    for (int iteration = 0; iteration < 100 && damping < 1.0e10; ++iteration)
-    {
-        for (int j = 0; j < parameters; ++j)
-        {
-            // Forward, or backward at a bound; a parameter boxed in both
-            // ways stays where it is.
-            constexpr double step = 1.0e-7;
-            auto& column = jacobian[static_cast<std::size_t>(j)];
-            DispersionFit nudged = fit;
-            nudged[static_cast<std::size_t>(j)] += step;
-            double sign = 1.0;
-            if (!(cost(nudged, trial) < std::numeric_limits<double>::infinity()))
-            {
-                nudged[static_cast<std::size_t>(j)] -= 2.0 * step;
-                sign = -1.0;
-                if (!(cost(nudged, trial) < std::numeric_limits<double>::infinity()))
-                {
-                    column.fill(0.0);
-                    continue;
-                }
-            }
-            for (int i = 0; i < residuals; ++i)
-                column[static_cast<std::size_t>(i)]
-                    = sign * (trial[static_cast<std::size_t>(i)] - cents[static_cast<std::size_t>(i)]) / step;
-        }
-        // (J^T J + damping diag(J^T J)) delta = -J^T e, by Gaussian
-        // elimination with partial pivoting.
-        std::array<std::array<double, maxParameters + 1>, maxParameters> system {};
-        for (int row = 0; row < parameters; ++row)
-        {
-            const auto& u = jacobian[static_cast<std::size_t>(row)];
-            for (int column = 0; column < parameters; ++column)
-            {
-                const auto& w = jacobian[static_cast<std::size_t>(column)];
-                double sum = 0.0;
-                for (int i = 0; i < residuals; ++i)
-                    sum += u[static_cast<std::size_t>(i)] * w[static_cast<std::size_t>(i)];
-                system[static_cast<std::size_t>(row)][static_cast<std::size_t>(column)] = sum;
-            }
-            double gradient = 0.0;
-            for (int i = 0; i < residuals; ++i)
-                gradient += u[static_cast<std::size_t>(i)] * cents[static_cast<std::size_t>(i)];
-            system[static_cast<std::size_t>(row)][parameters] = -gradient;
-            system[static_cast<std::size_t>(row)][static_cast<std::size_t>(row)] *= 1.0 + damping;
-        }
-        bool solved = true;
-        for (int column = 0; column < parameters && solved; ++column)
-        {
-            int pivot = column;
-            for (int row = column + 1; row < parameters; ++row)
-                if (dspMath::Abs(system[static_cast<std::size_t>(row)][static_cast<std::size_t>(column)])
-                    > dspMath::Abs(system[static_cast<std::size_t>(pivot)][static_cast<std::size_t>(column)]))
-                    pivot = row;
-            std::swap(system[static_cast<std::size_t>(column)], system[static_cast<std::size_t>(pivot)]);
-            const double diagonal = system[static_cast<std::size_t>(column)][static_cast<std::size_t>(column)];
-            solved = dspMath::Abs(diagonal) > 1.0e-300;
-            for (int row = column + 1; row < parameters && solved; ++row)
-            {
-                const double factor = system[static_cast<std::size_t>(row)][static_cast<std::size_t>(column)] / diagonal;
-                for (int k = column; k <= parameters; ++k)
-                    system[static_cast<std::size_t>(row)][static_cast<std::size_t>(k)]
-                        -= factor * system[static_cast<std::size_t>(column)][static_cast<std::size_t>(k)];
-            }
-        }
-        DispersionFit delta {};
-        for (int row = parameters - 1; row >= 0 && solved; --row)
-        {
-            double sum = system[static_cast<std::size_t>(row)][parameters];
-            for (int k = row + 1; k < parameters; ++k)
-                sum -= system[static_cast<std::size_t>(row)][static_cast<std::size_t>(k)] * delta[static_cast<std::size_t>(k)];
-            delta[static_cast<std::size_t>(row)] = sum / system[static_cast<std::size_t>(row)][static_cast<std::size_t>(row)];
-        }
-        DispersionFit next = fit;
-        for (int k = 0; k < parameters; ++k)
-            next[static_cast<std::size_t>(k)] += delta[static_cast<std::size_t>(k)];
-        next[0] = std::min(0.0, next[0]);
-        const double candidate = solved ? cost(next, trial) : std::numeric_limits<double>::infinity();
-        if (candidate < current)
-        {
-            // Settled once a step gains under a millionth.
-            const bool settled = current - candidate < 1.0e-6 * current;
-            fit = next;
-            cents = trial;
-            current = candidate;
-            damping = std::max(1.0e-9, damping / 3.0);
-            if (settled)
-                break;
-        }
-        else
-            damping *= 4.0;
-    }
-    return true;
-}
-
-// Two sections start near 1.25 and 2.5 kHz, 800 Hz wide, and fit a koto
-// string's partials below 5 kHz within 2 cents when two sections suffice.
-// Where a partial still lands more than 2 cents from the stiff-string law,
-// a section is added at 3 kHz, 800 Hz wide, and the Levenberg-Marquardt fit
-// resumes from where the last one settled, up to four sections (resuming
-// keeps the upper sections from collapsing toward 0 Hz). The refined design
-// is kept only where it beats the first-order one.
-DispersionDesign refineDispersion(const DispersionDesign& firstOrder, double fundamental,
-                                  double inharmonicity, double sampleRate) noexcept
-{
-    const double omega1 = 2.0 * pi * fundamental / sampleRate;
-    // The partials whose stretched frequency is below the band's top.
-    const double top = std::min(5000.0, 0.2 * sampleRate);
-    int partials = 1;
-    while (partials < maxFittedPartials + 1 && fundamental * stretchedPartial(partials + 1, inharmonicity) < top)
-        ++partials;
-    DispersionDesign result = firstOrder;
-    if (partials <= 12)
-        return result;
-    std::array<double, maxFittedPartials> cents {};
-    DispersionFit fit {};
-    fit[0] = firstOrder.coefficient;
-    if (!dispersionErrors(fit, firstOrder.stages, 0, omega1, inharmonicity, partials, cents))
-        return result;
-    result.worstCents = worstOf(cents, partials);
-
-    for (int pairs = 2; pairs <= dispersionPairs; ++pairs)
-    {
-        for (int k = pairs == 2 ? 0 : pairs - 1; k < pairs; ++k)
-        {
-            fit[static_cast<std::size_t>(1 + 2 * k)] = dspMath::Exp(-2.0 * pi * 800.0 / sampleRate);
-            fit[static_cast<std::size_t>(2 + 2 * k)] = 2.0 * pi * (pairs == 2 ? 1250.0 * (k + 1) : 3000.0) / sampleRate;
-        }
-        if (!fitSections(fit, pairs, firstOrder.stages, omega1, inharmonicity, partials, cents))
-            break;
-        const double worst = worstOf(cents, partials);
-        if (worst < result.worstCents)
-        {
-            result.coefficient = fit[0];
-            result.pairs = pairs;
-            for (int k = 0; k < pairs; ++k)
-            {
-                const double r = fit[static_cast<std::size_t>(1 + 2 * k)];
-                const double theta = fit[static_cast<std::size_t>(2 + 2 * k)];
-                result.pair[static_cast<std::size_t>(k)] = { -2.0 * r * dspMath::Cos(theta), r * r };
-            }
-            result.worstCents = worst;
-        }
-        if (result.worstCents <= 2.0)
-            break;
-    }
-    return result;
-}
+using DispersionDesign = protocodus::dsp::filters::StringDispersionDesign;
 
 DispersionDesign designDispersion(double fundamental, double inharmonicity, double sampleRate,
                                   bool refine = true) noexcept
 {
-    const double omega1 = 2.0 * pi * fundamental / sampleRate;
-    const int partials = std::clamp(static_cast<int>(dspMath::Floor(std::min(5000.0, 0.2 * sampleRate) / fundamental)), 2, 12);
-    const auto lag = firstOrderLag;
-    const auto groupDelay = firstOrderGroupDelay;
-    const double infinity = std::numeric_limits<double>::infinity();
-    // The worst partial's error in cents with coefficient a = -0.0025 step.
-    const auto worstAt = [&] (int stages, int step)
-    {
-        const double a = -0.0025 * step;
-        const double delay = (2.0 * pi - stages * lag(a, omega1)) / omega1;
-        // The line, its Thiran section and the loss filters need some.
-        if (delay < 8.0)
-            return infinity;
-        double worst = 0.0;
-        for (int n = 2; n <= partials; ++n)
-        {
-            const double target = omega1 * stretchedPartial(n, inharmonicity);
-            double omega = target;
-            for (int iteration = 0; iteration < 4; ++iteration)
-                omega -= (omega * delay + stages * lag(a, omega) - 2.0 * pi * n)
-                       / (delay + stages * groupDelay(a, omega));
-            worst = std::max(worst, dspMath::Abs(1200.0 * dspMath::Log2(omega / target)));
-        }
-        return worst;
+    const protocodus::dsp::filters::StringDispersionOptions options {
+        maxDispersionStages,
+        8.0,
+        std::min(5000.0, 0.2 * sampleRate),
+        800.0,
+        { 1250.0, 2500.0, 3000.0, 3000.0 },
+        protocodus::dsp::filters::DispersionBoundary::ClampToZero,
+        2.0
     };
-    // Coarse steps of 0.02, then every 0.0025 step around the best: a sixth
-    // of the evaluations of the full grid (the setup of three instruments,
-    // levers included, fits in about half a second).
-    constexpr int lastStep = 380, coarse = 8;
-    std::array<DispersionDesign, maxDispersionStages + 1> best {};
-    for (int stages = 1; stages <= maxDispersionStages; ++stages)
-    {
-        DispersionDesign& found = best[static_cast<std::size_t>(stages)];
-        found.worstCents = infinity;
-        int centre = 0;
-        for (int step = 0; step <= lastStep; step += coarse)
-        {
-            const double worst = worstAt(stages, step);
-            if (worst == infinity)
-                break;
-            if (worst < found.worstCents)
-            {
-                found = { stages, -0.0025 * step, worst };
-                centre = step;
-            }
-        }
-        for (int step = std::max(0, centre - coarse + 1); step < std::min(lastStep + 1, centre + coarse); ++step)
-        {
-            const double worst = worstAt(stages, step);
-            if (worst < found.worstCents)
-                found = { stages, -0.0025 * step, worst };
-        }
-    }
-    // The fewest sections within a cent; otherwise the closest fit.
-    DispersionDesign chosen = best[1];
-    for (int stages = 1; stages <= maxDispersionStages; ++stages)
-    {
-        const DispersionDesign& design = best[static_cast<std::size_t>(stages)];
-        if (design.worstCents <= 1.0)
-        {
-            chosen = design;
-            break;
-        }
-        if (design.worstCents < chosen.worstCents)
-            chosen = design;
-    }
-    if (!refine)
-        return chosen;
-    DispersionDesign refined = refineDispersion(chosen, fundamental, inharmonicity, sampleRate);
-    // Where the second-order sections over fewer than maxDispersionStages
-    // still leave a partial below 5 kHz more than 2 cents from the law
-    // (as can happen on low stretches at high sample rates), retry the fit
-    // over all maxDispersionStages first-order stages.
-    const DispersionDesign& most = best[static_cast<std::size_t>(maxDispersionStages)];
-    if (refined.worstCents > 2.0 && chosen.stages < maxDispersionStages && most.worstCents < infinity)
-    {
-        const DispersionDesign retried = refineDispersion(most, fundamental, inharmonicity, sampleRate);
-        if (retried.worstCents < refined.worstCents)
-            refined = retried;
-    }
-    return refined;
+    return protocodus::dsp::filters::DesignStringDispersion(
+        fundamental, inharmonicity, sampleRate, options, refine);
 }
 
 Complex lossSectionResponse(const LossSectionDesign& s, double omega) noexcept
@@ -694,7 +359,7 @@ inline bool fastFinite(double x) noexcept { return protocodus::dsp::math::IsFini
 // (Aculele d6c184b, Aculyre 61889b1). A value less its whole part is exact,
 // so these are the library's integers for every such value
 // (Acukoto.LoopPair); adding a half first would round 0.5 - 2^-54 up.
-ACUKOTO_FORCE_INLINE int floorInt(double x) noexcept
+[[maybe_unused]] ACUKOTO_FORCE_INLINE int floorInt(double x) noexcept
 {
     return dspMath::FloorToInt(x);
 }
@@ -798,8 +463,7 @@ constexpr double firstOrderDelayCutoff = 2.0001;
 // ordinary 1.3/2.3 tap switch has a substantial phase gap near Nyquist.
 int wholeFor(double samples) noexcept
 {
-    return samples < 8.0 ? std::max(1, ceilInt(samples - firstOrderDelayCutoff))
-                         : floorInt(samples - 1.3);
+    return protocodus::dsp::filters::WaveguideLineTap(samples, firstOrderDelayCutoff);
 }
 
 // What sets one polarisation's pitch: its frequency, its filters and the
@@ -863,13 +527,7 @@ struct LoopDesign
 template <std::size_t Capacity>
 void clearRing(std::array<float, Capacity>& ring, int start, int count) noexcept
 {
-    static_assert((Capacity & (Capacity - 1)) == 0, "a ring's size is a power of two");
-    const int capacity = static_cast<int>(Capacity);
-    start &= capacity - 1;
-    count = std::clamp(count, 0, capacity);
-    const int first = std::min(count, capacity - start);
-    std::fill_n(ring.begin() + start, first, 0.0f);
-    std::fill_n(ring.begin(), count - first, 0.0f);
+    protocodus::dsp::filters::WaveguideHistory<static_cast<int>(Capacity)>::ClearSpan(ring.data(), start, count);
 }
 
 // One polarisation of one stretch of a string: the round trip from the
@@ -1683,23 +1341,15 @@ void runModes(ModeBank& bank, const BarVector& force, StrikeDrive& strike, doubl
         const Double2 d1 = Double2::Of(static_cast<double>(d4[2]), static_cast<double>(d4[3]));
         const Double2 x0 = Double2::Load(b0 + k) * d0;
         const Double2 x1 = Double2::Load(b0 + k + 2) * d1;
-        const Double2 v0 = x0 + Double2::Load(s1 + k);
-        const Double2 v1 = x1 + Double2::Load(s1 + k + 2);
-        const Double2 n0 = Double2::Load(s2 + k) - Double2::Load(a1 + k) * v0;
-        const Double2 n1 = Double2::Load(s2 + k + 2) - Double2::Load(a1 + k + 2) * v1;
-        (-x0 - Double2::Load(a2 + k) * v0).Store(s2 + k);
-        (-x1 - Double2::Load(a2 + k + 2) * v1).Store(s2 + k + 2);
-        n0.Store(s1 + k);
-        n1.Store(s1 + k + 2);
+        const auto advanced = protocodus::dsp::modal::AdvanceModes4<protocodus::dsp::modal::ModeProducts::Separate>(
+            x0, x1, a1 + k, a2 + k, s1 + k, s2 + k, pullState + k);
+        const Double2 v0 = advanced.low;
+        const Double2 v1 = advanced.high;
         if (needY)
         {
             v0.Store(y + k);
             v1.Store(y + k + 2);
         }
-        *reinterpret_cast<Float4*>(pullState + k) = Float4 {
-            static_cast<float>(n0[0]), static_cast<float>(n0[1]),
-            static_cast<float>(n1[0]), static_cast<float>(n1[1])
-        };
         const Float4 wl = *reinterpret_cast<const Float4*>(wL + k);
         const Float4 wr = *reinterpret_cast<const Float4*>(wR + k);
         const Float4 wlq = *reinterpret_cast<const Float4*>(wLQ + k);
@@ -2145,183 +1795,16 @@ __attribute__((target("avx2,fma"))) void runModesFma(ModeBank& bank, const BarVe
 
 #endif
 
-struct BarMatrix
-{
-    std::array<std::array<double, barCoordinates>, barCoordinates> m {};
+using BarMatrix = protocodus::dsp::modal::BridgeMatrix<barCoordinates>;
+using protocodus::dsp::modal::BridgeProducts;
+using protocodus::dsp::modal::BridgeSimd;
+using Random = protocodus::dsp::math::BoxMullerNoise;
 
-    static BarMatrix identity() noexcept
-    {
-        BarMatrix r;
-        for (std::size_t i = 0; i < barCoordinates; ++i)
-            r.m[i][i] = 1.0;
-        return r;
-    }
-    BarMatrix operator*(const BarMatrix& o) const noexcept
-    {
-        BarMatrix r;
-        for (std::size_t i = 0; i < barCoordinates; ++i)
-            for (std::size_t j = 0; j < barCoordinates; ++j)
-                for (std::size_t k = 0; k < barCoordinates; ++k)
-                    r.m[i][j] += m[i][k] * o.m[k][j];
-        return r;
-    }
-    BarMatrix transposed() const noexcept
-    {
-        BarMatrix r;
-        for (std::size_t i = 0; i < barCoordinates; ++i)
-            for (std::size_t j = 0; j < barCoordinates; ++j)
-                r.m[j][i] = m[i][j];
-        return r;
-    }
-    // m^T v. Each output's sum runs over j in order, as m v's would on the
-    // untransposed matrix, while the outputs run side by side as vectors.
-    ACUKOTO_FORCE_INLINE BarVector transposeApply(const BarVector& v) const noexcept
-    {
-#if defined(__clang__) || defined(__GNUC__)
-        Double2 r[barCoordinates / 2] {};
-        for (std::size_t j = 0; j < barCoordinates; ++j)
-        {
-            const Double2 vj = Double2::Splat(v[j]);
-            const double* row = m[j].data();
-#if defined(__clang__)
-#pragma unroll
-#endif
-            for (std::size_t i = 0; i < barCoordinates / 2; ++i)
-                r[i] += Double2::Load(row + 2 * i) * vj;
-        }
-        BarVector out;
-#if defined(__clang__)
-#pragma unroll
-#endif
-        for (std::size_t i = 0; i < barCoordinates / 2; ++i)
-            r[i].Store(out.data() + 2 * i);
-        return out;
-#else
-        BarVector r {};
-        for (std::size_t j = 0; j < barCoordinates; ++j)
-            for (std::size_t i = 0; i < barCoordinates; ++i)
-                r[i] += m[j][i] * v[j];
-        return r;
-#endif
-    }
-};
-
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
-BarVector transposeApplyPlain(const BarMatrix& matrix, const BarVector& v) noexcept
-{
-    return matrix.transposeApply(v);
-}
-
-// BarMatrix::transposeApply four outputs to a vector: each output's sum
-// still runs over j in order, with no fused multiply-add, so the result is
-// the same to the bit.
-ACUKOTO_TARGET_AVX2_NO_FMA BarVector transposeApplyAvx(const BarMatrix& matrix, const BarVector& v) noexcept
-{
-    typedef double V __attribute__((vector_size(32), aligned(8), may_alias));
-    static_assert(alignof(V) == 8, "bar matrices require unaligned SIMD loads");
-    static_assert(barCoordinates % 4 == 2, "the last two outputs take one Double2");
-    constexpr std::size_t wide = barCoordinates / 4;
-    V r[wide] {};
-    Double2 last = Double2::Splat(0.0);
-    for (std::size_t j = 0; j < barCoordinates; ++j)
-    {
-        const double* row = matrix.m[j].data();
-        const V vj { v[j], v[j], v[j], v[j] };
-        for (std::size_t i = 0; i < wide; ++i)
-            r[i] += *reinterpret_cast<const V*>(row + 4 * i) * vj;
-        last += Double2::Load(row + 4 * wide) * Double2::Splat(v[j]);
-    }
-    BarVector out;
-    dspMath::MemCopy(out.data(), r, sizeof(r));
-    dspMath::MemCopy(out.data() + 4 * wide, &last, sizeof(last));
-    return out;
-}
-
-// transposeApplyAvx with fused multiply-adds, for CPUs with FMA3; it rounds
-// once per term, so it matches the portable sum to rounding, not to the bit.
-__attribute__((target("avx2,fma"))) BarVector transposeApplyFma(const BarMatrix& matrix, const BarVector& v) noexcept
-{
-    typedef double V __attribute__((vector_size(32), aligned(8), may_alias));
-    constexpr std::size_t wide = barCoordinates / 4;
-    V r[wide] {};
-    Double2 last = Double2::Splat(0.0);
-    for (std::size_t j = 0; j < barCoordinates; ++j)
-    {
-        const double* row = matrix.m[j].data();
-        const V vj { v[j], v[j], v[j], v[j] };
-        for (std::size_t i = 0; i < wide; ++i)
-            r[i] = __builtin_ia32_vfmaddpd256(*reinterpret_cast<const V*>(row + 4 * i), vj, r[i]);
-        last = Double2 { __builtin_ia32_vfmaddpd(Double2::Load(row + 4 * wide).v, Double2::Splat(v[j]).v, last.v) };
-    }
-    BarVector out;
-    dspMath::MemCopy(out.data(), r, sizeof(r));
-    dspMath::MemCopy(out.data() + 4 * wide, &last, sizeof(last));
-    return out;
-}
-#endif
-
-// Gauss-Jordan with partial pivoting (setup only). After column c is
-// eliminated, a's columns up to c are read by nothing that reaches r, the
-// pivots or the factors, so each step updates only the columns after it.
 template <typename T, std::size_t N>
 std::array<std::array<T, N>, N> inverse(std::array<std::array<T, N>, N> a) noexcept
 {
-    std::array<std::array<T, N>, N> r {};
-    for (std::size_t i = 0; i < N; ++i)
-        r[i][i] = T(1.0);
-    for (std::size_t c = 0; c < N; ++c)
-    {
-        std::size_t pivot = c;
-        for (std::size_t i = c + 1; i < N; ++i)
-            if (dspMath::Abs(a[i][c]) > dspMath::Abs(a[pivot][c]))
-                pivot = i;
-        std::swap(a[c], a[pivot]);
-        std::swap(r[c], r[pivot]);
-        const T scale = T(1.0) / a[c][c];
-        for (std::size_t j = c + 1; j < N; ++j)
-            a[c][j] *= scale;
-        for (std::size_t j = 0; j < N; ++j)
-            r[c][j] *= scale;
-        for (std::size_t i = 0; i < N; ++i)
-            if (i != c)
-            {
-                const T factor = a[i][c];
-                for (std::size_t j = c + 1; j < N; ++j)
-                    a[i][j] -= factor * a[c][j];
-                for (std::size_t j = 0; j < N; ++j)
-                    r[i][j] -= factor * r[c][j];
-            }
-    }
-    return r;
+    return protocodus::dsp::math::Inverse(a);
 }
-
-// Standard normal (Box-Muller), cut at three deviations. Preserved over
-// Ziggurat because AcukotoPresets/KeyTouches/Strikes touch tables are
-// calibrated to Box-Muller's mapping; libm-free FastMath Log/Cos shifts draws
-// only by ULPs (Acukoto.Levels stays within 0.01 dB).
-struct Random
-{
-    std::uint64_t state { 0x9e3779b97f4a7c15ull };
-    void seed(std::uint64_t value) noexcept { state = value ? value : 0x9e3779b97f4a7c15ull; }
-    std::uint64_t next() noexcept
-    {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        return state;
-    }
-    // Uniform in [-1, 1).
-    double bipolar() noexcept
-    {
-        return static_cast<double>(next() >> 11) * (2.0 / 9007199254740992.0) - 1.0;
-    }
-    // Standard normal (Box-Muller), cut at three deviations.
-    double gaussian() noexcept
-    {
-        const double u = (static_cast<double>(next() >> 11) + 1.0) * (1.0 / 9007199254740992.0);
-        return dspMath::Clamp(fastSqrt(-2.0 * dspMath::Log(u)) * dspMath::Cos(pi * bipolar()), -3.0, 3.0);
-    }
-};
 
 // The walls' mode damping: paulownia's own Q across the grain, 60, the lower
 // of the two Coaldrake measured (JASA 148 (2020) 3153, Table I; 140 along
@@ -4287,7 +3770,7 @@ struct AcukotoEngine::State
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
     bool fusedProcess { false };
     decltype(&runModes) renderModes {runModes};
-    decltype(&transposeApplyPlain) applyTransposed {transposeApplyPlain};
+    BridgeSimd bridgeSimd { BridgeSimd::Portable };
 #endif
     int quietSamples { 0 };
     int controlCountdown { 0 };
@@ -4405,8 +3888,7 @@ void AcukotoEngine::prepare(double sampleRate, const AcukotoEngine* prepared)
     state_->room.Prepare(sampleRate_, prepared ? &prepared->state_->room : nullptr);
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
     state_->renderModes=dspMath::HasAvx2Fma()?runModesFma:dspMath::HasAvx2()?runModesAvx:runModes;
-    state_->applyTransposed=dspMath::HasAvx2Fma()?transposeApplyFma
-                           :dspMath::HasAvx2()?transposeApplyAvx:transposeApplyPlain;
+    state_->bridgeSimd = protocodus::dsp::modal::DetectBridgeSimd();
     state_->fusedProcess=dspMath::HasAvx2Fma();
 #endif
     state_->outputSmoothing = 1.0 - dspMath::Exp(-1.0 / (0.01 * sampleRate_));
@@ -4425,8 +3907,8 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
     s.instrument = instrument;
     const double fs = sampleRate_;
     stringCount_ = std::clamp(instrument.stringCount, 1, maxStrings);
-    s.random.seed(0x5eed1ac0ffeeull);
-    s.hand.seed(0x1ef7a11dull);
+    s.random.Seed(0x5eed1ac0ffeeull);
+    s.hand.Seed(0x1ef7a11dull);
 
     // ---- The body ---------------------------------------------------------
     const BodySpec& body = instrument.body;
@@ -4611,7 +4093,7 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
             for (std::size_t j = 0; j < barCoordinates; ++j)
                 y0m.m[i][j] += mode.b0 * mode.participation[i] * mode.participation[j];
     }
-    s.immediateMobilityTransposed = y0m.transposed();
+    s.immediateMobilityTransposed = y0m.Transposed();
     s.strikeMobility = {};
     for (std::size_t key = 0; key < strikeKeys.size(); ++key)
         for (int k = 0; k < s.modeCount; ++k)
@@ -4655,14 +4137,8 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
     }
     for (std::size_t i = 0; i < barCoordinates; ++i)
         s.stringImpedance[i] = zg.m[i][i];
-    BarMatrix junction = BarMatrix::identity();
-    const BarMatrix product = y0m * zg;
-    for (std::size_t i = 0; i < barCoordinates; ++i)
-        for (std::size_t j = 0; j < barCoordinates; ++j)
-            junction.m[i][j] += product.m[i][j];
-    BarMatrix solve;
-    solve.m = inverse(junction.m);
-    s.solveTransposed = solve.transposed();
+    const BarMatrix solve = y0m.LoadedInverse(zg);
+    s.solveTransposed = solve.Transposed();
 
     // ---- Tuning: each port's reflection phase from the continuous model --
     // Each stretch's loop, both planes, sees the ji loaded by every other
@@ -4738,34 +4214,17 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
                 }
                 return 0.5 * (leads[0] + leads[1]);
             };
-            const auto lagAt = [&] (const LoopDesign& loop, double omega, double lineDelay, double lead)
-            {
-                const int whole = wholeFor(lineDelay);
-                const double fraction = lineDelay - whole;
-                double t1 = 0.0, t2 = 0.0;
-                const int order = lineDelay <= firstOrderDelayCutoff ? 1 : 2;
-                if (order == 1)
-                    t1 = protocodus::dsp::filters::Thiran1Coefficient(fraction);
-                else
-                    protocodus::dsp::filters::Thiran2Coefficients(fraction, t1, t2);
-                return omega * whole + allpassLag(order, t1, t2, omega) + loop.filterLag(omega) - lead;
-            };
             const double omega0 = 2.0 * pi * f0 / fs;
             const double lead0 = reflectionLead(f0);
             for (int plane = 0; plane < 2; ++plane)
             {
                 LoopDesign& loop = planes[static_cast<std::size_t>(plane)];
-                double lower = lagAt(loop, omega0, 6.0, lead0) < 2.0 * pi ? 6.0 : minimumLineDelay;
-                double upper = delayCapacity - 16.0;
-                for (int iteration = 0; iteration < 60; ++iteration)
-                {
-                    const double middle = 0.5 * (lower + upper);
-                    if (lagAt(loop, omega0, middle, lead0) < 2.0 * pi)
-                        lower = middle;
-                    else
-                        upper = middle;
-                }
-                loop.restLineDelay = 0.5 * (lower + upper);
+                const protocodus::dsp::filters::WaveguideLineTuning tuning {
+                    omega0, loop.filterLag(omega0), lead0, firstOrderDelayCutoff
+                };
+                const double lower = tuning.Lag(6.0, allpassLag) < 2.0 * pi ? 6.0 : minimumLineDelay;
+                const double upper = delayCapacity - 16.0;
+                loop.restLineDelay = tuning.Solve(lower, upper, allpassLag);
             }
             for (std::size_t k = 0; k < bendRatios.size(); ++k)
             {
@@ -4774,25 +4233,19 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
                 for (int plane = 0; plane < 2; ++plane)
                 {
                     LoopDesign& loop = planes[static_cast<std::size_t>(plane)];
-                    loop.lagCycles[k] = (lagAt(loop, omega, loop.restLineDelay, lead)
+                    const protocodus::dsp::filters::WaveguideLineTuning tuning {
+                        omega, loop.filterLag(omega), lead, firstOrderDelayCutoff
+                    };
+                    loop.lagCycles[k] = (tuning.Lag(loop.restLineDelay, allpassLag)
                                          - omega * loop.restLineDelay) / (2.0 * pi);
                     const double estimated = (1.0 - loop.lagCycles[k]) * loop.loopDelay / bendRatios[k];
                     if (estimated < 8.0
-                        && lagAt(loop, omega, 8.0, lead) >= 2.0 * pi)
+                        && tuning.Lag(8.0, allpassLag) >= 2.0 * pi)
                     {
                         // Near Nyquist the interpolator's phase depends strongly
                         // on its own fractional delay. Solve that actual section,
                         // rather than scaling the phase measured at the rest tap.
-                        double lower = minimumLineDelay, upper = 8.0;
-                        for (int iteration = 0; iteration < 60; ++iteration)
-                        {
-                            const double middle = 0.5 * (lower + upper);
-                            if (lagAt(loop, omega, middle, lead) < 2.0 * pi)
-                                lower = middle;
-                            else
-                                upper = middle;
-                        }
-                        const double line = 0.5 * (lower + upper);
+                        const double line = tuning.Solve(minimumLineDelay, 8.0, allpassLag);
                         loop.lagCycles[k] = 1.0 - line * bendRatios[k] / loop.loopDelay;
                     }
                 }
@@ -4898,8 +4351,8 @@ void AcukotoEngine::reset() noexcept
     s.idle = true;
     s.quietSamples = 0;
     s.controlCountdown = 0;
-    s.random.seed(0x5eed1ac0ffeeull);
-    s.hand.seed(0x1ef7a11dull);
+    s.random.Seed(0x5eed1ac0ffeeull);
+    s.hand.Seed(0x1ef7a11dull);
     s.bend = s.bendTarget;
     s.handString = -1;
     s.output = s.outputTarget;
@@ -5352,7 +4805,7 @@ ACUKOTO_NOINLINE void AcukotoEngine::runScrapes() noexcept
         const double stroke = scrape.twoWay ? (doubled >= 1.0 ? doubled - 1.0 : doubled) : t;
         const double length = voice.length;
         const double x = std::clamp(scrape.from + (scrape.to - scrape.from) * travel, 0.0, 0.8 * length);
-        const double noise = s.random.gaussian();
+        const double noise = s.random.ClippedGaussian();
         const double y = scrape.b0 * (noise - scrape.x2) - scrape.a1 * scrape.y1 - scrape.a2 * scrape.y2;
         scrape.x2 = scrape.x1;
         scrape.x1 = noise;
@@ -5544,8 +4997,8 @@ void AcukotoEngine::startNote(int index, int midiNote, float velocity, int press
 int AcukotoEngine::strokeInterval(double nominal) noexcept
 {
     State& s = *state_;
-    const double motor = strokeMotorSpread * sampleRate_ * s.random.gaussian();
-    const double samples = (nominal + strokeTimerSpread * s.random.gaussian()) * sampleRate_ + motor - s.strokeDelay;
+    const double motor = strokeMotorSpread * sampleRate_ * s.random.ClippedGaussian();
+    const double samples = (nominal + strokeTimerSpread * s.random.ClippedGaussian()) * sampleRate_ + motor - s.strokeDelay;
     s.strokeDelay = motor;
     return std::max(1, nearestInt(samples));
 }
@@ -5793,7 +5246,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
     const auto deviation = [&] (int k)
     {
         double& d = memory.deviation[static_cast<std::size_t>(k)];
-        d = held * d + fresh * s.random.gaussian();
+        d = held * d + fresh * s.random.ClippedGaussian();
         return d;
     };
     constexpr double distanceSpread = 0.008;
@@ -6364,7 +5817,7 @@ ACUKOTO_NOINLINE void AcukotoEngine::runControlTick() noexcept
         {
             // A unit-variance one-pole of the hand's draws.
             voice.pressWaver = s.waverPole * voice.pressWaver
-                             + s.waverNormalization * s.hand.gaussian();
+                             + s.waverNormalization * s.hand.ClippedGaussian();
             press = fastSqrt(1.0 + (press * press - 1.0)
                                  * (1.0 + 2.0 * pressForceSpread * voice.pressWaver));
         }
@@ -6504,9 +5957,9 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
         // modes moved by Y0_hand F_hand more than the reflected waves did.
         const BarVector& past = s.modalPast;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
-        BarVector rhs = s.applyTransposed(y0, drive);
+        BarVector rhs = y0.ApplyColumnsDispatch(drive, s.bridgeSimd);
 #else
-        BarVector rhs = y0.transposeApply(drive);
+        BarVector rhs = y0.ApplyColumns<BridgeProducts::Separate>(drive);
 #endif
         for (std::size_t i = 0; i < barCoordinates; ++i)
             rhs[i] += past[i];
@@ -6514,9 +5967,9 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
             for (std::size_t i = 0; i < barCoordinates; ++i)
                 rhs[i] += s.strikeMobility[static_cast<std::size_t>(hit.key)][i] * hand.force;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
-        const BarVector velocity = s.applyTransposed(solve, rhs);
+        const BarVector velocity = solve.ApplyColumnsDispatch(rhs, s.bridgeSimd);
 #else
-        const BarVector velocity = solve.transposeApply(rhs);
+        const BarVector velocity = solve.ApplyColumns<BridgeProducts::Separate>(rhs);
 #endif
         BarVector plateForce;
         for (std::size_t i = 0; i < barCoordinates; ++i)
