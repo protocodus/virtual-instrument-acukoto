@@ -1,5 +1,7 @@
 #include "AcukotoEngine.h"
+#include "ProtocodusDSP/Control/Drift.h"
 #include "ProtocodusDSP/Control/Smoother.h"
+#include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Filters/StringDispersion.h"
 #include "ProtocodusDSP/Filters/StringFilterResponse.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
@@ -13,7 +15,7 @@
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Modal/BridgeMatrix.h"
-#include "ProtocodusDSP/Modal/ResonatorBlock.h"
+#include "ProtocodusDSP/Modal/ModalBank.h"
 #include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
 #include "AcukotoStrikes.h"
 #include "PluckShape.h"
@@ -285,15 +287,6 @@ inline LossSectionDesign bendingLossSection(double factor, double inharmonicity,
 // End of the code copied from Acustra.
 // ---------------------------------------------------------------------------
 
-// Phase lag of an allpass z^-N A(1/z)/A(z) is N omega + 2 arg A(e^{j omega});
-// A's roots lie inside the circle, so arg A never wraps.
-double allpassLag(int order, double c1, double c2, double omega) noexcept
-{
-    const Complex a = 1.0 + c1 * dspMath::ExpI(-omega)
-                    + c2 * dspMath::ExpI(-2.0 * omega);
-    return order * omega + 2.0 * dspMath::Arg(a);
-}
-
 // Dispersion as `stages` identical first-order allpass sections (Rauhala and
 // Valimaki's tunable design, here searched rather than read off their
 // formula): the stage count and coefficient whose worst partial up to the
@@ -342,10 +335,9 @@ DispersionDesign designDispersion(double fundamental, double inharmonicity, doub
 #endif
 
 using Double2 = dspMath::Double2;
-#if defined(__clang__) || defined(__GNUC__)
-typedef float Float4 __attribute__((vector_size(16), aligned(4), may_alias));
+using Float4 = dspMath::Float4;
 static_assert(alignof(Float4) == 4 && alignof(Double2) == 8, "unaligned 128-bit SIMD vectors");
-
+#if defined(__clang__) || defined(__GNUC__)
 ACUKOTO_FORCE_INLINE double fastAbs(double x) noexcept { return protocodus::dsp::math::Abs(x); }
 ACUKOTO_FORCE_INLINE double fastSqrt(double x) noexcept { return protocodus::dsp::math::Sqrt(x); }
 ACUKOTO_FORCE_INLINE bool fastFinite(double x) noexcept { return protocodus::dsp::math::IsFinite(x); }
@@ -370,10 +362,6 @@ ACUKOTO_FORCE_INLINE int nearestInt(double x) noexcept
 {
     return dspMath::RoundToInt(x);
 }
-
-// y = x - (1 - z^-1)(c0 + c1 z^-1) / A(z) x: the section above with its unit
-// gain at DC exact in any precision (ProtocodusDSP/Filters/StringLoss.h).
-using UnitDcSection = protocodus::dsp::filters::UnitDcSection<double>;
 
 // The frequency ratios at which setup measures each loop's phase lag for the
 // pitch bend and the tension glide: every quarter semitone over the bend's
@@ -457,7 +445,7 @@ constexpr double firstOrderDelayCutoff = 2.0001;
 
 // The line's whole samples for a delay of `samples`, leaving the Thiran
 // section a fraction in [1.3, 2.3): about 2, where the section is a pure
-// delay at every frequency (Loop::setLineDelay). Below eight samples use
+// delay at every frequency (LoopPair::setLineDelay). Below eight samples use
 // (1.0001, 2.0001], joining adjacent taps through exact integer delays. The
 // ordinary 1.3/2.3 tap switch has a substantial phase gap near Nyquist.
 int wholeFor(double samples) noexcept
@@ -487,7 +475,7 @@ struct LoopDesign
     std::array<double, bendPoints> lagCycles {};
 
     // The longest line the design asks for from `lowest` times its own
-    // frequency up, `lowest` under bendRatios' first: Loop::lineDelayAt
+    // frequency up, `lowest` under bendRatios' first: LoopCold::lineDelayAt
     // before any mute, which only shortens it. Between two of bendRatios
     // that is one straight line in the ratio over another, so it peaks at
     // one of the two, and below the first it runs on the same way, down to
@@ -514,441 +502,6 @@ struct LoopDesign
             dispersionStages, dispersion, dispersionPairs, pair, constantDesign, bendingDesign);
     }
 };
-
-// One polarisation of one stretch of a string: the round trip from the
-// bridge (the ji) to the stretch's fixed end (the ryukaku or the unkaku) and
-// back, holding the velocity wave that will next arrive at the bridge. The
-// fixed end's inversion is folded into what the bridge writes.
-struct Loop
-{
-    int write { 0 };
-    int whole { 64 };
-    int pendingAhead { 0 };
-    bool firstOrder { false };
-    double fraction { 0.0 };
-    double thiranA1 { 0.0 }, thiranA2 { 0.0 };
-    double tx1 { 0.0 }, tx2 { 0.0 }, ty1 { 0.0 }, ty2 { 0.0 };
-    // The wave that last arrived at the bridge.
-    double last { 0.0 };
-    int dispersionStages { 0 };
-    // The longest line setLineDelay() grants, in whole samples.
-    // setInstrument() makes it the longest any of the loop's designs asks
-    // for within the controls' range (LoopDesign::longestLine), so it
-    // shortens nothing the instrument plays; before that it is the ring's
-    // own limit. It bounds how far back the line is read: see reach(). An
-    // int in the gap beside an int, so that the loop is as large as it was:
-    // eight bytes more cost ordinary playing 17%
-    // (Docs/benchmarks/cpu-consolidation-2026-11-09.md).
-    int longest { delayCapacity - 6 };
-    double dispersion { 0.0 };
-    double dispersionCents { 0.0 };  // the design's worst partial error
-    std::array<double, maxDispersionStages> dispersionState {};
-    int dispersionPairs { 0 };
-    std::array<std::array<double, 2>, acukoto::dispersionPairs> pair {};
-    std::array<std::array<double, 2>, acukoto::dispersionPairs> pairState {};
-    UnitDcSection constantLoss {};
-    UnitDcSection bendingLoss {};
-    LossSectionDesign constantDesign {};
-    LossSectionDesign bendingDesign {};
-    double gain { 1.0 };
-    // A finger resting near the bridge (mutedStroke): a one-pole loss, and
-    // its delay at the fundamental, which the line gives up.
-    double muteCoefficient { 0.0 };
-    double muteState { 0.0 };
-    double muteDelay { 0.0 };
-    double damping { 1.0 };
-    double dampingTarget { 1.0 };
-    double dampingStep { 0.0 };
-    // The line delay at rest (whole + fraction) and the whole loop's delay
-    // at the fundamental, both in samples.
-    double restLineDelay { 68.0 };
-    double loopDelay { 70.0 };
-    std::array<double, bendPoints> lagCycles {};
-    std::array<float, delayCapacity> line {};
-    // A pluck's first round trip, still to arrive at the bridge, by sample.
-    // It enters at the loop's output rather than the line because the loop's
-    // filters hold part of a period (the dispersion stages up to a fifth of
-    // it on a bass string): a wave squeezed into the line alone would leave
-    // a gap and pluck at the wrong point.
-    std::array<float, delayCapacity> pending {};
-
-    // How far behind the cursor the line can be read or changed, in samples.
-    // setLineDelay() alone moves the tap, and leaves whole under samples - 1
-    // (its fraction is at least 1.1, and wholeFor() rounds samples - 2 up or
-    // samples - 1.3 down) or at 1, with samples no more than `longest`. The
-    // tap is read at write - whole (read, readPair) and its two past inputs
-    // at write - 1 - whole and write - 2 - whole (setLineDelay), and the wave
-    // a tsume stops within whole (pluck). So nothing reaches further than
-    // whole + 2: under longest + 3.
-    int reach() const noexcept { return longest + 3; }
-
-    // Stops the wave and everything still on its way, keeping the pitch and
-    // the hand's damping. Of the line, only the reach() slots behind the
-    // cursor are zeroed: an older slot is written, as the cursor comes round
-    // to it, before the tap can be that far back again. Of `pending`, only
-    // what is still to arrive: every write to it lies within pendingAhead of
-    // the cursor (pluck and runScrapes raise pendingAhead over what they
-    // add; what a tsume stops is only scaled), and each sample's read zeroes
-    // its slot as the cursor passes, so the rest of the ring is zero already.
-    void silence(bool rewind = false) noexcept
-    {
-        History::Clear(line.data(), pending.data(), write, pendingAhead, reach(), rewind);
-        tx1 = tx2 = ty1 = ty2 = last = 0.0;
-        dispersionState.fill(0.0);
-        pairState = {};
-        constantLoss.Reset();
-        bendingLoss.Reset();
-        muteState = 0.0;
-    }
-
-    void reset() noexcept
-    {
-        // Discard pending arrivals at the old cursor before rewinding.
-        silence(true);
-        muteCoefficient = muteDelay = 0.0;
-        damping = dampingTarget = 1.0;
-        dampingStep = 0.0;
-        setLineDelay(restLineDelay);
-    }
-
-    // Keeps the Thiran fraction in [1.1, 2.3), and once it leaves moves the
-    // tap to bring it back into [1.3, 2.3) (wholeFor): the section is a pure
-    // delay at 2 and strays from it at high frequencies the further the
-    // fraction is from 2, at 11 kHz and 48 kHz by under 0.05 samples in that
-    // range, 0.27 at 3 and 1.2 at 4.5. Fractions resting 4 to 5 deep had
-    // left the steel A5's partials above 6 kHz up to 50 cents sharp, and up
-    // to 33 under a held bend of half a semitone while the tap could drift
-    // to 5. A treble string's tension glide is under 0.4 samples at 48 kHz;
-    // a hard pluck's glide moves a bass string's tap a few times. The
-    // section's past inputs move with the tap, so the wave passes it
-    // unbroken.
-    void setLineDelay(double samples) noexcept
-    {
-        // The supported key/rate/bend range fits. Keep a future/custom
-        // design beyond that range from turning a capped integer tap into
-        // an enormous (and unstable) Thiran fraction, and every line within
-        // what a clear zeroes (reach).
-        samples = std::clamp(samples, minimumLineDelay, static_cast<double>(longest));
-        const bool useFirstOrder = samples <= firstOrderDelayCutoff;
-        const double current = samples - whole;
-        if (samples >= 8.0 && !firstOrder && current >= 1.1 && current < 2.3)
-        {
-            if (current == fraction)
-                return;
-            fraction = current;
-        }
-        else
-        {
-            const int nextWhole = std::clamp(wholeFor(samples), 1, delayCapacity - 8);
-            if (nextWhole == whole && current == fraction && useFirstOrder == firstOrder)
-                return;
-            if (nextWhole != whole)
-            {
-                whole = nextWhole;
-                tx1 = line[static_cast<std::size_t>((write - 1 - whole) & (delayCapacity - 1))];
-                tx2 = line[static_cast<std::size_t>((write - 2 - whole) & (delayCapacity - 1))];
-            }
-            fraction = samples - whole;
-        }
-        firstOrder = useFirstOrder;
-        // A second-order Thiran is stable only for D > 1. With a single
-        // explicit line sample, the highest supported notes need D < 1;
-        // the first-order section realizes a stable allpass for that delay.
-        if (firstOrder)
-        {
-            thiranA1 = protocodus::dsp::filters::Thiran1Coefficient(fraction);
-            thiranA2 = 0.0;
-        }
-        else
-            protocodus::dsp::filters::Thiran2Coefficients(fraction, thiranA1, thiranA2);
-    }
-
-#if defined(__clang__) || defined(__GNUC__)
-    // Only normal/parallel polarisations of the same string stretch may be
-    // paired. designPlanes gives them identical dispersion, loss and gain;
-    // updateDamping and pluck set identical damping and mute coefficients.
-    // reset aligns their cursors and process writes both once per sample.
-    // Their bridge phases, delay taps, filter histories and pending plucks
-    // remain independent, so the two Thiran sections use their own values.
-    ACUKOTO_FORCE_INLINE static void readPair(Loop& a, Loop& b, double& outA, double& outB) noexcept
-    {
-        // The very short first-order realization is rare. Keep it on the
-        // retained scalar path, including mixed orders, so the normal paired
-        // filters keep their straight-line vector schedule.
-        if (a.firstOrder || b.firstOrder)
-        {
-            outA = a.read();
-            outB = b.read();
-            return;
-        }
-        const int write = a.write;
-        const Double2 x = Double2::Of(
-            static_cast<double>(a.line[static_cast<std::size_t>((write - a.whole) & (delayCapacity - 1))]),
-            static_cast<double>(b.line[static_cast<std::size_t>((write - b.whole) & (delayCapacity - 1))])
-        );
-        const Double2 a1 = Double2::Of(a.thiranA1, b.thiranA1);
-        const Double2 a2 = Double2::Of(a.thiranA2, b.thiranA2);
-        const Double2 tx1 = Double2::Of(a.tx1, b.tx1);
-        const Double2 tx2 = Double2::Of(a.tx2, b.tx2);
-        const Double2 ty1 = Double2::Of(a.ty1, b.ty1);
-        const Double2 ty2 = Double2::Of(a.ty2, b.ty2);
-        // Difference form: y = tx2 + a1*(tx1 - ty1) + a2*(x - ty2), avoiding
-        // cancellation impulses when fractional coefficients or taps shift.
-        Double2 y = dspMath::MulAdd(
-            dspMath::MulAdd(tx2, a1, tx1 - ty1),
-            a2, x - ty2);
-        const Double2 flushedY = dspMath::FlushDenormal(y);
-        a.tx2 = tx1[0];
-        b.tx2 = tx1[1];
-        a.tx1 = x[0];
-        b.tx1 = x[1];
-        a.ty2 = ty1[0];
-        b.ty2 = ty1[1];
-        a.ty1 = flushedY[0];
-        b.ty1 = flushedY[1];
-
-        const int stages = a.dispersionStages;
-        const Double2 disp = Double2::Splat(a.dispersion);
-        for (int stage = 0; stage < stages; ++stage)
-        {
-            const auto s = static_cast<std::size_t>(stage);
-            const Double2 st = Double2::Of(a.dispersionState[s], b.dispersionState[s]);
-            const Double2 out = dspMath::MulAdd(st, disp, y);
-            const Double2 nextSt = dspMath::MulSub(y, disp, out);
-            a.dispersionState[s] = nextSt[0];
-            b.dispersionState[s] = nextSt[1];
-            y = out;
-        }
-        const int pairs = a.dispersionPairs;
-        for (int k = 0; k < pairs; ++k)
-        {
-            const auto idx = static_cast<std::size_t>(k);
-            const Double2 c1 = Double2::Splat(a.pair[idx][0]);
-            const Double2 c2 = Double2::Splat(a.pair[idx][1]);
-            const Double2 st0 = Double2::Of(a.pairState[idx][0], b.pairState[idx][0]);
-            const Double2 st1 = Double2::Of(a.pairState[idx][1], b.pairState[idx][1]);
-            const Double2 out = dspMath::MulAdd(st0, c2, y);
-            const Double2 next0 = dspMath::MulAdd(st1, c1, y - out);
-            const Double2 next1 = dspMath::MulSub(y, c2, out);
-            a.pairState[idx][0] = next0[0];
-            b.pairState[idx][0] = next0[1];
-            a.pairState[idx][1] = next1[0];
-            b.pairState[idx][1] = next1[1];
-            y = out;
-        }
-        y = protocodus::dsp::filters::ProcessPair(a.constantLoss, b.constantLoss, y);
-        y = protocodus::dsp::filters::ProcessPair(a.bendingLoss, b.bendingLoss, y);
-        if (a.muteCoefficient != 0.0)
-        {
-            const Double2 mc = Double2::Splat(a.muteCoefficient);
-            const Double2 ms = Double2::Of(a.muteState, b.muteState);
-            y = dspMath::MulAdd(y, mc, ms - y);
-            a.muteState = y[0];
-            b.muteState = y[1];
-        }
-        if (a.dampingStep != 0.0)
-        {
-            double damping = a.damping + a.dampingStep;
-            double step = a.dampingStep;
-            if ((step < 0.0 && damping <= a.dampingTarget)
-                || (step > 0.0 && damping >= a.dampingTarget))
-            {
-                damping = a.dampingTarget;
-                step = 0.0;
-            }
-            a.damping = b.damping = damping;
-            a.dampingStep = b.dampingStep = step;
-        }
-        const Double2 arriving = Double2::Of(
-            History::Consume(a.pending.data(), write, a.pendingAhead),
-            History::Consume(b.pending.data(), write, b.pendingAhead));
-        const Double2 g = Double2::Splat(a.gain);
-        const Double2 d = Double2::Splat(a.damping);
-        y = dspMath::MulAdd(arriving, y * g, d);
-        a.last = outA = y[0];
-        b.last = outB = y[1];
-    }
-#endif
-
-    double read() noexcept
-    {
-        const double x = line[static_cast<std::size_t>((write - whole) & (delayCapacity - 1))];
-        double y = firstOrder ? tx1 + thiranA1 * (x - ty1)
-                              : (tx2 + thiranA1 * (tx1 - ty1)) + thiranA2 * (x - ty2);
-        tx2 = tx1;
-        tx1 = x;
-        ty2 = ty1;
-        ty1 = dspMath::FlushDenormal(y);
-        for (int stage = 0; stage < dispersionStages; ++stage)
-        {
-            const double out = dispersion * y + dispersionState[stage];
-            dispersionState[stage] = y - dispersion * out;
-            y = out;
-        }
-        for (int k = 0; k < dispersionPairs; ++k)
-        {
-            const double c1 = pair[static_cast<std::size_t>(k)][0], c2 = pair[static_cast<std::size_t>(k)][1];
-            auto& state = pairState[static_cast<std::size_t>(k)];
-            const double out = c2 * y + state[0];
-            state[0] = c1 * (y - out) + state[1];
-            state[1] = y - c2 * out;
-            y = out;
-        }
-        y = constantLoss.Process(y);
-        y = bendingLoss.Process(y);
-        if (muteCoefficient != 0.0)
-            y = muteState = y + muteCoefficient * (muteState - y);
-        if (dampingStep != 0.0)
-        {
-            damping += dampingStep;
-            if ((dampingStep < 0.0 && damping <= dampingTarget)
-                || (dampingStep > 0.0 && damping >= dampingTarget))
-            {
-                damping = dampingTarget;
-                dampingStep = 0.0;
-            }
-        }
-        const float arriving = History::Consume(pending.data(), write, pendingAhead);
-        y = y * gain * damping + arriving;
-        last = y;
-        return y;
-    }
-
-    void writeSample(double value) noexcept
-    {
-        line[static_cast<std::size_t>(write)] = static_cast<float>(value);
-        write = (write + 1) & (delayCapacity - 1);
-    }
-
-    // The loss per round trip a resting hand adds, reached over one round trip.
-    void setDamping(double target) noexcept
-    {
-        dampingTarget = target;
-        const double steps = std::max(1.0, loopDelay);
-        dampingStep = (target - damping) / steps;
-        if (dampingStep == 0.0)
-            damping = target;
-    }
-
-    // The line delay that keeps the loop resonant at `ratio` times its own
-    // frequency, (1 - lag) loopDelay / ratio, the lag interpolated between
-    // the ratios setup measured (extrapolated past the last, where the glide
-    // takes a full bend). Scaling the line alone would leave the
-    // dispersion's phase delay at its own frequency: 11 cents flat of a
-    // two-semitone bend on A4.
-    double lineDelayAt(double ratio, std::size_t k, double t) const noexcept
-    {
-        const double lag = lagCycles[k] + t * (lagCycles[k + 1] - lagCycles[k]);
-        return (1.0 - lag) * loopDelay / ratio - muteDelay;
-    }
-
-    // Takes a new pitch while the wave keeps travelling.
-    void apply(const LoopDesign& design) noexcept
-    {
-        // Sections the old design left idle hold stale state.
-        for (int stage = dispersionStages; stage < design.dispersionStages; ++stage)
-            dispersionState[static_cast<std::size_t>(stage)] = 0.0;
-        for (int k = dispersionPairs; k < design.dispersionPairs; ++k)
-            pairState[static_cast<std::size_t>(k)] = {};
-        gain = design.gain;
-        dispersionStages = design.dispersionStages;
-        dispersion = design.dispersion;
-        dispersionPairs = design.dispersionPairs;
-        pair = design.pair;
-        dispersionCents = design.dispersionCents;
-        constantDesign = design.constantDesign;
-        bendingDesign = design.bendingDesign;
-        constantLoss.Design(constantDesign);
-        bendingLoss.Design(bendingDesign);
-        restLineDelay = design.restLineDelay;
-        loopDelay = design.loopDelay;
-        lagCycles = design.lagCycles;
-        setLineDelay(restLineDelay);
-    }
-};
-
-ACUKOTO_FORCE_INLINE void setLane(Double2& d, int lane, double value) noexcept
-{
-    d = lane == 0 ? Double2::Of(value, d[1]) : Double2::Of(d[0], value);
-}
-
-ACUKOTO_FORCE_INLINE Double2 widenFloat2(const float* p) noexcept
-{
-#if defined(PROTOCODUSDSP_VECTOR_LANES) && (defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 9))
-    const dspMath::Float2Fast pair = dspMath::Float2Fast::Load(p);
-    return { __builtin_convertvector(pair.v, Double2::Lanes) };
-#else
-    return Double2::Of(static_cast<double>(p[0]), static_cast<double>(p[1]));
-#endif
-}
-
-// Two-lane difference-form unit-DC loss section: both polarisations' state
-// and coefficients sit side by side in Double2 so every step loads/stores
-// 128-bit vectors directly with zero scalar pack/unpack.
-struct UnitDcPair
-{
-    Double2 c0 { Double2::Splat(0.0) };
-    Double2 c1 { Double2::Splat(0.0) };
-    Double2 a1 { Double2::Splat(0.0) };
-    Double2 a2 { Double2::Splat(0.0) };
-    Double2 previousInput { Double2::Splat(0.0) };
-    Double2 previousDifference { Double2::Splat(0.0) };
-    Double2 u1 { Double2::Splat(0.0) };
-    Double2 u2 { Double2::Splat(0.0) };
-
-    std::uint8_t design(const LossSectionDesign& d0, const LossSectionDesign& d1) noexcept
-    {
-        const std::uint8_t m0 = (d0.gain != 1.0 || d0.a1 != 0.0 || d0.a2 != 0.0) ? 1u : 0u;
-        const std::uint8_t m1 = (d1.gain != 1.0 || d1.a1 != 0.0 || d1.a2 != 0.0) ? 2u : 0u;
-        c0 = Double2::Of(1.0 - d0.gain, 1.0 - d1.gain);
-        c1 = Double2::Of(d0.n2 - d0.a2, d1.n2 - d1.a2);
-        a1 = Double2::Of(d0.a1, d1.a1);
-        a2 = Double2::Of(d0.a2, d1.a2);
-        return static_cast<std::uint8_t>(m0 | m1);
-    }
-
-    void reset() noexcept
-    {
-        previousInput = Double2::Splat(0.0);
-        previousDifference = Double2::Splat(0.0);
-        u1 = Double2::Splat(0.0);
-        u2 = Double2::Splat(0.0);
-    }
-
-    double processLane(int lane, double x) noexcept
-    {
-        const double diff = x - previousInput[lane];
-        const double w = c0[lane] * diff + c1[lane] * previousDifference[lane];
-        const double u = w - a1[lane] * u1[lane] - a2[lane] * u2[lane];
-        setLane(previousInput, lane, x);
-        setLane(previousDifference, lane, diff);
-        setLane(u2, lane, u1[lane]);
-        setLane(u1, lane, dspMath::FlushDenormal(u));
-        return x - u;
-    }
-
-    ACUKOTO_FORCE_INLINE Double2 process(Double2 x, std::uint8_t activeMask) noexcept
-    {
-        if (activeMask == 0)
-            return x;
-        if (activeMask == 3)
-        {
-            const Double2 diff = x - previousInput;
-            const Double2 w = dspMath::MulAdd(c1 * previousDifference, c0, diff);
-            const Double2 u = dspMath::MulSub(dspMath::MulSub(w, a1, u1), a2, u2);
-            const Double2 next = dspMath::FlushDenormal(u);
-            previousInput = x;
-            previousDifference = diff;
-            u2 = u1;
-            u1 = next;
-            return x - u;
-        }
-        return Double2::Of(
-            (activeMask & 1u) != 0 ? processLane(0, x[0]) : x[0],
-            (activeMask & 2u) != 0 ? processLane(1, x[1]) : x[1]);
-    }
-};
-static_assert(sizeof(UnitDcPair) == 128 && alignof(UnitDcPair) == 8, "paired unit-DC loss section");
 
 // Large per-pair ring buffers kept outside the hot filter state so all 13
 // voices' paired filters fit contiguously in L1 data cache. The delay line
@@ -982,9 +535,24 @@ struct LoopCold
     }
 };
 
+ACUKOTO_FORCE_INLINE void setLane(Double2& d, int lane, double value) noexcept
+{
+    d = lane == 0 ? Double2::Of(value, d[1]) : Double2::Of(d[0], value);
+}
+
+ACUKOTO_FORCE_INLINE Double2 widenFloat2(const float* p) noexcept
+{
+#if defined(PROTOCODUSDSP_VECTOR_LANES) && (defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 9))
+    const dspMath::Float2Fast pair = dspMath::Float2Fast::Load(p);
+    return { __builtin_convertvector(pair.v, Double2::Lanes) };
+#else
+    return Double2::Of(static_cast<double>(p[0]), static_cast<double>(p[1]));
+#endif
+}
+
 // Co-located paired polarisations of one stretch of a string: all hot
-// per-sample filter state sits side by side in Double2 (~808 bytes total),
-// removing scalar pack/unpack across the 132 KB stride of two Loop structs.
+// per-sample filter state sits side by side in Double2, removing scalar
+// pack/unpack across separate loops.
 struct LoopPair
 {
     int write { 0 };
@@ -994,33 +562,25 @@ struct LoopPair
     int dispersionPairs { 0 };
     std::array<int, 2> longest { delayCapacity - 6, delayCapacity - 6 };
     std::uint8_t firstOrderMask { 0 };
-    std::uint8_t constantLossMask { 0 };
-    std::uint8_t bendingLossMask { 0 };
-    std::uint8_t padFlags { 0 };
 
     Double2 thiranA1 { Double2::Splat(0.0) };
     Double2 thiranA2 { Double2::Splat(0.0) };
-    Double2 tx1 { Double2::Splat(0.0) };
-    Double2 tx2 { Double2::Splat(0.0) };
-    Double2 ty1 { Double2::Splat(0.0) };
-    Double2 ty2 { Double2::Splat(0.0) };
+    protocodus::dsp::filters::Thiran2<Double2> thiran {};
 
     Double2 dispersion { Double2::Splat(0.0) };
     std::array<Double2, maxDispersionStages> dispersionState {};
 
     std::array<std::array<double, 2>, acukoto::dispersionPairs> pair {};
-    std::array<std::array<Double2, 2>, acukoto::dispersionPairs> pairState {};
+    std::array<protocodus::dsp::filters::SecondOrderAllpass<Double2>, acukoto::dispersionPairs> pairFilters {};
 
-    UnitDcPair constantLoss {};
-    UnitDcPair bendingLoss {};
+    protocodus::dsp::filters::UnitDcSection<Double2> constantLoss {};
+    protocodus::dsp::filters::UnitDcSection<Double2> bendingLoss {};
 
     Double2 muteState { Double2::Splat(0.0) };
     Double2 last { Double2::Splat(0.0) };
     double muteCoefficient { 0.0 };
     double gain { 1.0 };
-    double damping { 1.0 };
-    double dampingTarget { 1.0 };
-    double dampingStep { 0.0 };
+    protocodus::dsp::control::LinearRamp damping { 1.0, 1.0, 0.0, 0 };
     double muteDelay { 0.0 };
 
     int reach(int lane) const noexcept { return longest[static_cast<std::size_t>(lane)] + 3; }
@@ -1045,6 +605,20 @@ struct LoopPair
             line[static_cast<std::size_t>((start + i) & (delayCapacity - 1))][uLane] = 0.0f;
     }
 
+    static double processUnitDcLane(protocodus::dsp::filters::UnitDcSection<Double2>& s, int lane, double x) noexcept
+    {
+        if (!s.active)
+            return x;
+        const double diff = x - s.previousInput[lane];
+        const double w = s.c0[lane] * diff + s.c1[lane] * s.previousDifference[lane];
+        const double u = w - s.a1[lane] * s.u1[lane] - s.a2[lane] * s.u2[lane];
+        setLane(s.previousInput, lane, x);
+        setLane(s.previousDifference, lane, diff);
+        setLane(s.u2, lane, s.u1[lane]);
+        setLane(s.u1, lane, dspMath::FlushDenormal(u));
+        return x - u;
+    }
+
     void silence(LoopRings& rings, bool rewind = false) noexcept
     {
         History::ClearSpan(rings.pending[0].data(), write, pendingAhead[0]);
@@ -1063,13 +637,14 @@ struct LoopPair
             clearLineLaneSpan(rings.line, 0, write - reach0, reach0);
             clearLineLaneSpan(rings.line, 1, write - reach1, reach1);
         }
-        tx1 = tx2 = ty1 = ty2 = last = Double2::Splat(0.0);
+        thiran.Reset();
+        last = Double2::Splat(0.0);
         for (auto& st : dispersionState)
             st = Double2::Splat(0.0);
-        for (auto& p : pairState)
-            p = { Double2::Splat(0.0), Double2::Splat(0.0) };
-        constantLoss.reset();
-        bendingLoss.reset();
+        for (auto& pf : pairFilters)
+            pf.Reset();
+        constantLoss.Reset();
+        bendingLoss.Reset();
         muteState = Double2::Splat(0.0);
     }
 
@@ -1077,8 +652,7 @@ struct LoopPair
     {
         silence(rings, true);
         muteCoefficient = muteDelay = 0.0;
-        damping = dampingTarget = 1.0;
-        dampingStep = 0.0;
+        damping.Snap(1.0);
         setLineDelay(0, cold.restLineDelay[0], rings, cold);
         setLineDelay(1, cold.restLineDelay[1], rings, cold);
     }
@@ -1104,8 +678,8 @@ struct LoopPair
             if (nextWhole != whole[uLane])
             {
                 whole[uLane] = nextWhole;
-                setLane(tx1, lane, rings.line[static_cast<std::size_t>((write - 1 - nextWhole) & (delayCapacity - 1))][uLane]);
-                setLane(tx2, lane, rings.line[static_cast<std::size_t>((write - 2 - nextWhole) & (delayCapacity - 1))][uLane]);
+                setLane(thiran.x1, lane, rings.line[static_cast<std::size_t>((write - 1 - nextWhole) & (delayCapacity - 1))][uLane]);
+                setLane(thiran.x2, lane, rings.line[static_cast<std::size_t>((write - 2 - nextWhole) & (delayCapacity - 1))][uLane]);
             }
             cold.fraction[uLane] = samples - whole[uLane];
         }
@@ -1122,18 +696,18 @@ struct LoopPair
         setLane(thiranA2, lane, a2);
     }
 
-    double readLane(int lane, LoopRings& rings) noexcept
+    double readLane(int lane, LoopRings& rings, double dampingValue) noexcept
     {
         const auto uLane = static_cast<std::size_t>(lane);
         const double x = rings.line[static_cast<std::size_t>((write - whole[uLane]) & (delayCapacity - 1))][uLane];
         const bool isFirst = (firstOrderMask & static_cast<std::uint8_t>(1u << lane)) != 0;
         double y = isFirst
-            ? tx1[lane] + thiranA1[lane] * (x - ty1[lane])
-            : (tx2[lane] + thiranA1[lane] * (tx1[lane] - ty1[lane])) + thiranA2[lane] * (x - ty2[lane]);
-        setLane(tx2, lane, tx1[lane]);
-        setLane(tx1, lane, x);
-        setLane(ty2, lane, ty1[lane]);
-        setLane(ty1, lane, dspMath::FlushDenormal(y));
+            ? thiran.x1[lane] + thiranA1[lane] * (x - thiran.y1[lane])
+            : (thiran.x2[lane] + thiranA1[lane] * (thiran.x1[lane] - thiran.y1[lane])) + thiranA2[lane] * (x - thiran.y2[lane]);
+        setLane(thiran.x2, lane, thiran.x1[lane]);
+        setLane(thiran.x1, lane, x);
+        setLane(thiran.y2, lane, thiran.y1[lane]);
+        setLane(thiran.y1, lane, dspMath::FlushDenormal(y));
         const double disp = dispersion[0];
         for (int stage = 0; stage < dispersionStages; ++stage)
         {
@@ -1145,43 +719,33 @@ struct LoopPair
         for (int k = 0; k < dispersionPairs; ++k)
         {
             const auto idx = static_cast<std::size_t>(k);
+            auto& pf = pairFilters[idx];
             const double c1 = pair[idx][0], c2 = pair[idx][1];
-            const double st0 = pairState[idx][0][lane];
-            const double st1 = pairState[idx][1][lane];
-            const double out = c2 * y + st0;
-            setLane(pairState[idx][0], lane, c1 * (y - out) + st1);
-            setLane(pairState[idx][1], lane, y - c2 * out);
+            const double out = pf.x2[lane] + c1 * (pf.x1[lane] - pf.y1[lane]) + c2 * (y - pf.y2[lane]);
+            setLane(pf.x2, lane, pf.x1[lane]);
+            setLane(pf.x1, lane, y);
+            setLane(pf.y2, lane, pf.y1[lane]);
+            setLane(pf.y1, lane, dspMath::FlushDenormal(out));
             y = out;
         }
-        if ((constantLossMask & static_cast<std::uint8_t>(1u << lane)) != 0)
-            y = constantLoss.processLane(lane, y);
-        if ((bendingLossMask & static_cast<std::uint8_t>(1u << lane)) != 0)
-            y = bendingLoss.processLane(lane, y);
+        y = processUnitDcLane(constantLoss, lane, y);
+        y = processUnitDcLane(bendingLoss, lane, y);
         if (muteCoefficient != 0.0)
         {
             y = y + muteCoefficient * (muteState[lane] - y);
             setLane(muteState, lane, y);
         }
         const float arriving = History::Consume(rings.pending[uLane].data(), write, pendingAhead[uLane]);
-        y = y * gain * damping + arriving;
+        y = y * gain * dampingValue + arriving;
         setLane(last, lane, y);
         return y;
     }
 
     ACUKOTO_NOINLINE void readSlow(LoopRings& rings, double& outA, double& outB) noexcept
     {
-        if (dampingStep != 0.0)
-        {
-            damping += dampingStep;
-            if ((dampingStep < 0.0 && damping <= dampingTarget)
-                || (dampingStep > 0.0 && damping >= dampingTarget))
-            {
-                damping = dampingTarget;
-                dampingStep = 0.0;
-            }
-        }
-        outA = readLane(0, rings);
-        outB = readLane(1, rings);
+        const double d = damping.Next();
+        outA = readLane(0, rings, d);
+        outB = readLane(1, rings, d);
     }
 
     ACUKOTO_FORCE_INLINE void read(LoopRings& rings, double& outA, double& outB) noexcept
@@ -1204,16 +768,7 @@ struct LoopPair
                 static_cast<double>(rings.line[static_cast<std::size_t>((w - whole[0]) & (delayCapacity - 1))][0]),
                 static_cast<double>(rings.line[static_cast<std::size_t>((w - whole[1]) & (delayCapacity - 1))][1]));
         }
-        // Difference form: y = tx2 + a1*(tx1 - ty1) + a2*(x - ty2), avoiding
-        // cancellation impulses when fractional coefficients or taps shift.
-        Double2 y = dspMath::MulAdd(
-            dspMath::MulAdd(tx2, thiranA1, tx1 - ty1),
-            thiranA2, x - ty2);
-        const Double2 flushedY = dspMath::FlushDenormal(y);
-        tx2 = tx1;
-        tx1 = x;
-        ty2 = ty1;
-        ty1 = flushedY;
+        Double2 y = thiran.Process(x, thiranA1, thiranA2);
 
         const int stages = dispersionStages;
         const Double2 disp = dispersion;
@@ -1229,36 +784,17 @@ struct LoopPair
         for (int k = 0; k < pairs; ++k)
         {
             const auto idx = static_cast<std::size_t>(k);
-            const Double2 c1 = Double2::Splat(pair[idx][0]);
-            const Double2 c2 = Double2::Splat(pair[idx][1]);
-            const Double2 st0 = pairState[idx][0];
-            const Double2 st1 = pairState[idx][1];
-            const Double2 out = dspMath::MulAdd(st0, c2, y);
-            pairState[idx][0] = dspMath::MulAdd(st1, c1, y - out);
-            pairState[idx][1] = dspMath::MulSub(y, c2, out);
-            y = out;
+            y = pairFilters[idx].Process(y, Double2::Splat(pair[idx][0]), Double2::Splat(pair[idx][1]));
         }
-        y = constantLoss.process(y, constantLossMask);
-        y = bendingLoss.process(y, bendingLossMask);
+        y = constantLoss.Process(y);
+        y = bendingLoss.Process(y);
         if (muteCoefficient != 0.0)
         {
             const Double2 mc = Double2::Splat(muteCoefficient);
             y = dspMath::MulAdd(y, mc, muteState - y);
             muteState = y;
         }
-        if (dampingStep != 0.0)
-        {
-            double nextDamping = damping + dampingStep;
-            double nextStep = dampingStep;
-            if ((nextStep < 0.0 && nextDamping <= dampingTarget)
-                || (nextStep > 0.0 && nextDamping >= dampingTarget))
-            {
-                nextDamping = dampingTarget;
-                nextStep = 0.0;
-            }
-            damping = nextDamping;
-            dampingStep = nextStep;
-        }
+        const double dVal = damping.Next();
         Double2 arriving = Double2::Splat(0.0);
         if (pendingAhead[0] > 0 || pendingAhead[1] > 0)
         {
@@ -1267,7 +803,7 @@ struct LoopPair
                 History::Consume(rings.pending[1].data(), w, pendingAhead[1]));
         }
         const Double2 g = Double2::Splat(gain);
-        const Double2 d = Double2::Splat(damping);
+        const Double2 d = Double2::Splat(dVal);
         y = dspMath::MulAdd(arriving, y * g, d);
         last = y;
         outA = y[0];
@@ -1284,11 +820,13 @@ struct LoopPair
 
     void setDamping(double target, const LoopCold& cold) noexcept
     {
-        dampingTarget = target;
-        const double steps = std::max(1.0, cold.loopDelay[0]);
-        dampingStep = (target - damping) / steps;
-        if (dampingStep == 0.0)
-            damping = target;
+        if (target == damping.value)
+        {
+            damping.Snap(target);
+            return;
+        }
+        const int steps = std::max(1, nearestInt(cold.loopDelay[0]));
+        damping.AimNext(target, steps);
     }
 
     void apply(const LoopDesign& d0, const LoopDesign& d1, const LoopRings& rings, LoopCold& cold) noexcept
@@ -1296,7 +834,7 @@ struct LoopPair
         for (int stage = dispersionStages; stage < d0.dispersionStages; ++stage)
             dispersionState[static_cast<std::size_t>(stage)] = Double2::Splat(0.0);
         for (int k = dispersionPairs; k < d0.dispersionPairs; ++k)
-            pairState[static_cast<std::size_t>(k)] = { Double2::Splat(0.0), Double2::Splat(0.0) };
+            pairFilters[static_cast<std::size_t>(k)].Reset();
         gain = d0.gain;
         dispersionStages = d0.dispersionStages;
         dispersion = Double2::Splat(d0.dispersion);
@@ -1305,8 +843,8 @@ struct LoopPair
         cold.dispersionCents = d0.dispersionCents;
         cold.constantDesign = d0.constantDesign;
         cold.bendingDesign = d0.bendingDesign;
-        constantLossMask = constantLoss.design(d0.constantDesign, d1.constantDesign);
-        bendingLossMask = bendingLoss.design(d0.bendingDesign, d1.bendingDesign);
+        constantLoss.DesignPair(d0.constantDesign, d1.constantDesign);
+        bendingLoss.DesignPair(d0.bendingDesign, d1.bendingDesign);
         cold.restLineDelay = { d0.restLineDelay, d1.restLineDelay };
         cold.loopDelay = { d0.loopDelay, d1.loopDelay };
         cold.lagCycles = { d0.lagCycles, d1.lagCycles };
@@ -1348,31 +886,12 @@ struct Mode
     double bridgeShare { 0.0 };
 };
 
-// The modes as process() runs them, in transposed direct form II: a
-// structure of arrays, padded with silent modes to whole groups of `lanes`
-// so the compiler can vectorize each group. A mode's drive is its
-// participation times b0 and its pull on the bar the participation alone, so
-// one single-precision table serves both, and with the pull's copy of the
-// states it runs the two sums over 26 coordinates and the body's modes (291
-// at 48 kHz) four to a vector. The participations are rounded to single precision where the
-// modes are built (Mode::participation), so the junction's mobility is
-// exactly the bank's. The recursive states and filters stay double; the four
-// feed-forward microphone radiation weights run in single precision beside
-// the participations. Every ji meets every mode, so the bank is one part.
-struct ModeBank
-{
-    static constexpr int lanes = 8;
-    static constexpr int capacity = maxModes + 3 * lanes;
-    std::array<double, capacity> b0 {}, a1 {}, a2 {}, s1 {}, s2 {}, y {};
-    std::array<float, capacity> left {}, right {}, leftQuadrature {}, rightQuadrature {}, pullState {}, drive {};
-    std::array<std::array<float, capacity>, barCoordinates> participation {};
-    std::array<std::array<float, capacity>, strikeKeys.size()> strike {};
-    int count { 0 };
-#if defined(ACUKOTO_ENERGY_DIAGNOSTICS)
-    BarVector currentVelocity {};
-    double inputPower { 0.0 };
-#endif
-};
+// The modes as process() runs them, in transposed direct form II:
+// ProtocodusDSP's ModalBank<maxModes, 8, barCoordinates, 4> with float
+// participation/shape tables, double DF-II states, 4-output quadrature
+// radiation, and runtime-dispatched AVX2/FMA3 on x86-64.
+using ModeBank = protocodus::dsp::modal::ModalBank<maxModes, 8, barCoordinates, 4>;
+static_assert(alignof(ModeBank) <= 8, "Rack heap alignment requires alignof <= 8");
 
 // Each mode radiates j w W times its velocity, with W found at its own
 // frequency and kept at every other, its quadrature part as its in-phase
@@ -1447,125 +966,6 @@ struct PhaseNetwork
 #endif
 };
 
-#if defined(__clang__) || defined(__GNUC__)
-// Reduces eight float accumulation lanes pairwise in double, matching AVX2
-// pullOnBarFma's (lo + hi) pair reduction across platforms.
-ACUKOTO_FORCE_INLINE double reduceFloat8Pairwise(const Float4& lo, const Float4& hi) noexcept
-{
-    const Double2 s01 = Double2::Of(static_cast<double>(lo[0]), static_cast<double>(lo[1]))
-                      + Double2::Of(static_cast<double>(hi[0]), static_cast<double>(hi[1]));
-    const Double2 s23 = Double2::Of(static_cast<double>(lo[2]), static_cast<double>(lo[3]))
-                      + Double2::Of(static_cast<double>(hi[2]), static_cast<double>(hi[3]));
-    return (s01[0] + s01[1]) + (s23[0] + s23[1]);
-}
-#endif
-
-// The sum of double(weight) * y over the bank, keeping y in double so every
-// mode's bilinear zero at Nyquist cancels the pressure differentiator's pole
-// at z = -1 while halving the four radiation weight tables in cache.
-[[maybe_unused]] ACUKOTO_FORCE_INLINE void weightedSumPair(
-    const float* weightA, const float* weightB, const double* y, int count, double& outA, double& outB) noexcept
-{
-#if defined(__clang__) || defined(__GNUC__)
-    Double2 a0 = Double2::Splat(0.0), a1 = Double2::Splat(0.0), a2 = Double2::Splat(0.0), a3 = Double2::Splat(0.0);
-    Double2 b0 = Double2::Splat(0.0), b1 = Double2::Splat(0.0), b2 = Double2::Splat(0.0), b3 = Double2::Splat(0.0);
-    for (int group = 0; group < count; group += ModeBank::lanes)
-    {
-        const Double2 y0 = Double2::Load(y + group);
-        const Double2 y1 = Double2::Load(y + group + 2);
-        const Double2 y2 = Double2::Load(y + group + 4);
-        const Double2 y3 = Double2::Load(y + group + 6);
-        const Float4 wa0 = *reinterpret_cast<const Float4*>(weightA + group);
-        const Float4 wa1 = *reinterpret_cast<const Float4*>(weightA + group + 4);
-        const Float4 wb0 = *reinterpret_cast<const Float4*>(weightB + group);
-        const Float4 wb1 = *reinterpret_cast<const Float4*>(weightB + group + 4);
-        a0 += Double2::Of(static_cast<double>(wa0[0]), static_cast<double>(wa0[1])) * y0;
-        a1 += Double2::Of(static_cast<double>(wa0[2]), static_cast<double>(wa0[3])) * y1;
-        a2 += Double2::Of(static_cast<double>(wa1[0]), static_cast<double>(wa1[1])) * y2;
-        a3 += Double2::Of(static_cast<double>(wa1[2]), static_cast<double>(wa1[3])) * y3;
-        b0 += Double2::Of(static_cast<double>(wb0[0]), static_cast<double>(wb0[1])) * y0;
-        b1 += Double2::Of(static_cast<double>(wb0[2]), static_cast<double>(wb0[3])) * y1;
-        b2 += Double2::Of(static_cast<double>(wb1[0]), static_cast<double>(wb1[1])) * y2;
-        b3 += Double2::Of(static_cast<double>(wb1[2]), static_cast<double>(wb1[3])) * y3;
-    }
-    const Double2 sa = (a0 + a2) + (a1 + a3);
-    const Double2 sb = (b0 + b2) + (b1 + b3);
-    outA = sa[0] + sa[1];
-    outB = sb[0] + sb[1];
-#else
-    double laneA[ModeBank::lanes] {};
-    double laneB[ModeBank::lanes] {};
-    for (int group = 0; group < count; group += ModeBank::lanes)
-        for (int i = 0; i < ModeBank::lanes; ++i)
-        {
-            laneA[i] += static_cast<double>(weightA[group + i]) * y[group + i];
-            laneB[i] += static_cast<double>(weightB[group + i]) * y[group + i];
-        }
-    outA = ((laneA[0] + laneA[4]) + (laneA[2] + laneA[6])) + ((laneA[1] + laneA[5]) + (laneA[3] + laneA[7]));
-    outB = ((laneB[0] + laneB[4]) + (laneB[2] + laneB[6])) + ((laneB[1] + laneB[5]) + (laneB[3] + laneB[7]));
-#endif
-}
-
-[[maybe_unused]] ACUKOTO_FORCE_INLINE void radiationSums(const ModeBank& bank,
-    double& left, double& right, double& leftQuadrature, double& rightQuadrature) noexcept
-{
-#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
-    Double2 l0 = Double2::Splat(0.0), l1 = Double2::Splat(0.0), l2 = Double2::Splat(0.0), l3 = Double2::Splat(0.0);
-    Double2 r0 = Double2::Splat(0.0), r1 = Double2::Splat(0.0), r2 = Double2::Splat(0.0), r3 = Double2::Splat(0.0);
-    Double2 lq0 = Double2::Splat(0.0), lq1 = Double2::Splat(0.0), lq2 = Double2::Splat(0.0), lq3 = Double2::Splat(0.0);
-    Double2 rq0 = Double2::Splat(0.0), rq1 = Double2::Splat(0.0), rq2 = Double2::Splat(0.0), rq3 = Double2::Splat(0.0);
-    const double* y = bank.y.data();
-    const float* wL = bank.left.data();
-    const float* wR = bank.right.data();
-    const float* wLQ = bank.leftQuadrature.data();
-    const float* wRQ = bank.rightQuadrature.data();
-    const int count = bank.count;
-    for (int group = 0; group < count; group += ModeBank::lanes)
-    {
-        const Double2 y0 = Double2::Load(y + group);
-        const Double2 y1 = Double2::Load(y + group + 2);
-        const Double2 y2 = Double2::Load(y + group + 4);
-        const Double2 y3 = Double2::Load(y + group + 6);
-        const Float4 wl0 = *reinterpret_cast<const Float4*>(wL + group);
-        const Float4 wl1 = *reinterpret_cast<const Float4*>(wL + group + 4);
-        const Float4 wr0 = *reinterpret_cast<const Float4*>(wR + group);
-        const Float4 wr1 = *reinterpret_cast<const Float4*>(wR + group + 4);
-        const Float4 wlq0 = *reinterpret_cast<const Float4*>(wLQ + group);
-        const Float4 wlq1 = *reinterpret_cast<const Float4*>(wLQ + group + 4);
-        const Float4 wrq0 = *reinterpret_cast<const Float4*>(wRQ + group);
-        const Float4 wrq1 = *reinterpret_cast<const Float4*>(wRQ + group + 4);
-        l0 += Double2::Of(static_cast<double>(wl0[0]), static_cast<double>(wl0[1])) * y0;
-        l1 += Double2::Of(static_cast<double>(wl0[2]), static_cast<double>(wl0[3])) * y1;
-        l2 += Double2::Of(static_cast<double>(wl1[0]), static_cast<double>(wl1[1])) * y2;
-        l3 += Double2::Of(static_cast<double>(wl1[2]), static_cast<double>(wl1[3])) * y3;
-        r0 += Double2::Of(static_cast<double>(wr0[0]), static_cast<double>(wr0[1])) * y0;
-        r1 += Double2::Of(static_cast<double>(wr0[2]), static_cast<double>(wr0[3])) * y1;
-        r2 += Double2::Of(static_cast<double>(wr1[0]), static_cast<double>(wr1[1])) * y2;
-        r3 += Double2::Of(static_cast<double>(wr1[2]), static_cast<double>(wr1[3])) * y3;
-        lq0 += Double2::Of(static_cast<double>(wlq0[0]), static_cast<double>(wlq0[1])) * y0;
-        lq1 += Double2::Of(static_cast<double>(wlq0[2]), static_cast<double>(wlq0[3])) * y1;
-        lq2 += Double2::Of(static_cast<double>(wlq1[0]), static_cast<double>(wlq1[1])) * y2;
-        lq3 += Double2::Of(static_cast<double>(wlq1[2]), static_cast<double>(wlq1[3])) * y3;
-        rq0 += Double2::Of(static_cast<double>(wrq0[0]), static_cast<double>(wrq0[1])) * y0;
-        rq1 += Double2::Of(static_cast<double>(wrq0[2]), static_cast<double>(wrq0[3])) * y1;
-        rq2 += Double2::Of(static_cast<double>(wrq1[0]), static_cast<double>(wrq1[1])) * y2;
-        rq3 += Double2::Of(static_cast<double>(wrq1[2]), static_cast<double>(wrq1[3])) * y3;
-    }
-    const Double2 sl = (l0 + l2) + (l1 + l3);
-    const Double2 sr = (r0 + r2) + (r1 + r3);
-    const Double2 slq = (lq0 + lq2) + (lq1 + lq3);
-    const Double2 srq = (rq0 + rq2) + (rq1 + rq3);
-    left = sl[0] + sl[1];
-    right = sr[0] + sr[1];
-    leftQuadrature = slq[0] + slq[1];
-    rightQuadrature = srq[0] + srq[1];
-#else
-    weightedSumPair(bank.left.data(), bank.right.data(), bank.y.data(), bank.count, left, right);
-    weightedSumPair(bank.leftQuadrature.data(), bank.rightQuadrature.data(), bank.y.data(), bank.count,
-                    leftQuadrature, rightQuadrature);
-#endif
-}
-
 // The striking hands (AcukotoStrikes.h). A hand keeps 40% of its speed on
 // leaving (Hunt and Crossley's restitution; an estimate, like the rest). The
 // key's velocity sets the arrival speed, 0.02 to 0.5 m/s, geometrically, times
@@ -1578,612 +978,9 @@ constexpr double handFastest = 0.5;
 // A contact never lasts this long; it ends a hand that sticks.
 constexpr double handLongest = 0.05;
 
-// A hand's force on the body at one strike place: `shape` is the body's
-// outward displacement there per unit of each mode, `force` the generalized
-// force along that outward direction (a hand pressing in is negative), and
-// `velocity` comes back as the surface's outward velocity there.
-struct StrikeDrive
-{
-    const float* shape { nullptr };
-    double force { 0.0 };
-    double velocity { 0.0 };
-};
-
-// The generalized force on `width` modes from `first`: each coordinate's
-// share times its participations, summed in coordinate order.
-constexpr int driveBlock = 4 * ModeBank::lanes;
-template <int width>
-ACUKOTO_FORCE_INLINE void driveModes(const ModeBank& bank, const float* share, int first, float* drive) noexcept
-{
-#if defined(__clang__) || defined(__GNUC__)
-    Float4 sum[width / 4] {};
-    // Unrolled, the 26 coordinates' loads take fixed offsets: the loop's own
-    // count, step and jump were an eighth of the drive's instructions.
-#if defined(__clang__)
-#pragma unroll
-#else
-#pragma GCC unroll 26
-#endif
-    for (std::size_t c = 0; c < barCoordinates; ++c)
-    {
-        const Float4* p = reinterpret_cast<const Float4*>(bank.participation[c].data() + first);
-        const Float4 f { share[c], share[c], share[c], share[c] };
-#if defined(__clang__)
-#pragma unroll
-#endif
-        for (int v = 0; v < width / 4; ++v)
-            sum[v] += p[v] * f;
-    }
-    Float4* out = reinterpret_cast<Float4*>(drive + first);
-#if defined(__clang__)
-#pragma unroll
-#endif
-    for (int v = 0; v < width / 4; ++v)
-        out[v] = sum[v];
-#else
-    float sum[width] {};
-    for (std::size_t c = 0; c < barCoordinates; ++c)
-    {
-        const float* participation = bank.participation[c].data() + first;
-        for (int i = 0; i < width; ++i)
-            sum[i] += participation[i] * share[c];
-    }
-    for (int i = 0; i < width; ++i)
-        drive[first + i] = sum[i];
-#endif
-}
-
-// The modes' pull on `coordinates` bar coordinates from `first`: each
-// coordinate's participations times the states, in lanes, then the lanes.
-#if defined(__aarch64__)
-constexpr std::size_t pullBlock = 13;
-#else
-constexpr std::size_t pullBlock = 6;
-#endif
-template <std::size_t coordinates>
-ACUKOTO_FORCE_INLINE void pullOnBar(const ModeBank& bank, std::size_t first, BarVector& pull) noexcept
-{
-#if defined(__clang__) || defined(__GNUC__)
-    const float* pullState = bank.pullState.data();
-    Float4 lo[coordinates] {};
-    Float4 hi[coordinates] {};
-    for (int group = 0; group < bank.count; group += ModeBank::lanes)
-    {
-        const Float4 s0 = *reinterpret_cast<const Float4*>(pullState + group);
-        const Float4 s1 = *reinterpret_cast<const Float4*>(pullState + group + 4);
-#if defined(__clang__)
-#pragma unroll
-#endif
-        for (std::size_t c = 0; c < coordinates; ++c)
-        {
-            const float* p = bank.participation[first + c].data() + group;
-            lo[c] += *reinterpret_cast<const Float4*>(p) * s0;
-            hi[c] += *reinterpret_cast<const Float4*>(p + 4) * s1;
-        }
-    }
-#if defined(__clang__)
-#pragma unroll
-#endif
-    for (std::size_t c = 0; c < coordinates; ++c)
-        pull[first + c] = reduceFloat8Pairwise(lo[c], hi[c]);
-#else
-    const float* pullState = bank.pullState.data();
-    float lane[coordinates][ModeBank::lanes] {};
-    for (int group = 0; group < bank.count; group += ModeBank::lanes)
-        for (std::size_t c = 0; c < coordinates; ++c)
-        {
-            const float* participation = bank.participation[first + c].data() + group;
-            for (int i = 0; i < ModeBank::lanes; ++i)
-                lane[c][i] += participation[i] * pullState[group + i];
-        }
-    for (std::size_t c = 0; c < coordinates; ++c)
-        pull[first + c] = ((static_cast<double>(lane[c][0]) + static_cast<double>(lane[c][4]))
-                         + (static_cast<double>(lane[c][1]) + static_cast<double>(lane[c][5])))
-                        + ((static_cast<double>(lane[c][2]) + static_cast<double>(lane[c][6]))
-                         + (static_cast<double>(lane[c][3]) + static_cast<double>(lane[c][7])));
-#endif
-}
-
-// Runs the bank's modes one sample on under the force on the bar (and a
-// hand's, if one strikes). Returns what they radiate to each microphone (in
-// phase and in quadrature) and their pull on the bar's next velocity.
-void runModes(ModeBank& bank, const BarVector& force, StrikeDrive& strike, double& left, double& right,
-              double& leftQuadrature, double& rightQuadrature, BarVector& pull) noexcept
-{
-    const int count = bank.count;
-    // Each mode's generalized force. A block of modes takes every
-    // coordinate in turn, so its sums stay in registers instead of going
-    // through memory once per coordinate; each still adds the coordinates
-    // in order, so the result is the same to the bit.
-    std::array<float, barCoordinates> shareBuf;
-    float* share = shareBuf.data();
-    for (std::size_t c = 0; c < barCoordinates; ++c)
-        share[c] = static_cast<float>(force[c]);
-    float* drive = bank.drive.data();
-    int first = 0;
-    for (; first + driveBlock <= count; first += driveBlock)
-        driveModes<driveBlock>(bank, share, first, drive);
-    for (; first < count; first += ModeBank::lanes)
-        driveModes<ModeBank::lanes>(bank, share, first, drive);
-    if (strike.shape)
-    {
-        const auto strikeShare = static_cast<float>(strike.force);
-#if defined(__clang__) || defined(__GNUC__)
-        const Float4 f { strikeShare, strikeShare, strikeShare, strikeShare };
-        for (int k = 0; k < count; k += 4)
-            *reinterpret_cast<Float4*>(drive + k) += *reinterpret_cast<const Float4*>(strike.shape + k) * f;
-#else
-        for (int k = 0; k < count; ++k)
-            drive[k] += strike.shape[k] * strikeShare;
-#endif
-    }
-    // Plain pointers: the compiler vectorizes these loops only when it can
-    // see which arrays the stores leave alone.
-    const double* b0 = bank.b0.data();
-    const double* a1 = bank.a1.data();
-    const double* a2 = bank.a2.data();
-    double* s1 = bank.s1.data();
-    double* s2 = bank.s2.data();
-    float* pullState = bank.pullState.data();
-    double* y = bank.y.data();
-    // Scale each mode once after summing all bar and strike forces.
-    const auto advance = [&](int k) noexcept
-    {
-        const auto d = dspMath::Float4::Load(drive + k);
-        using protocodus::dsp::modal::ModeProducts;
-        return protocodus::dsp::modal::AdvanceModes4<ModeProducts::Separate>(
-            Double2::Load(b0 + k) * dspMath::WidenLow(d),
-            Double2::Load(b0 + k + 2) * dspMath::WidenHigh(d),
-            a1 + k, a2 + k, s1 + k, s2 + k, pullState + k);
-    };
-#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
-    Double2 l0 = Double2::Splat(0.0), l1 = Double2::Splat(0.0), l2 = Double2::Splat(0.0), l3 = Double2::Splat(0.0);
-    Double2 r0 = Double2::Splat(0.0), r1 = Double2::Splat(0.0), r2 = Double2::Splat(0.0), r3 = Double2::Splat(0.0);
-    Double2 lq0 = Double2::Splat(0.0), lq1 = Double2::Splat(0.0), lq2 = Double2::Splat(0.0), lq3 = Double2::Splat(0.0);
-    Double2 rq0 = Double2::Splat(0.0), rq1 = Double2::Splat(0.0), rq2 = Double2::Splat(0.0), rq3 = Double2::Splat(0.0);
-    const float* wL = bank.left.data();
-    const float* wR = bank.right.data();
-    const float* wLQ = bank.leftQuadrature.data();
-    const float* wRQ = bank.rightQuadrature.data();
-#if defined(ACUKOTO_ENERGY_DIAGNOSTICS)
-    const bool needY = true;
-#else
-    const bool needY = strike.shape != nullptr;
-#endif
-    const auto stepHalf = [&] (int k, Double2& la, Double2& lb, Double2& ra, Double2& rb,
-                               Double2& lqa, Double2& lqb, Double2& rqa, Double2& rqb) __attribute__((always_inline)) noexcept
-    {
-        const auto out = advance(k);
-        const Double2 v0 = out.low, v1 = out.high;
-        if (needY)
-        {
-            v0.Store(y + k);
-            v1.Store(y + k + 2);
-        }
-        const auto wl = dspMath::Float4::Load(wL + k);
-        const auto wr = dspMath::Float4::Load(wR + k);
-        const auto wlq = dspMath::Float4::Load(wLQ + k);
-        const auto wrq = dspMath::Float4::Load(wRQ + k);
-        la += dspMath::WidenLow(wl) * v0;
-        lb += dspMath::WidenHigh(wl) * v1;
-        ra += dspMath::WidenLow(wr) * v0;
-        rb += dspMath::WidenHigh(wr) * v1;
-        lqa += dspMath::WidenLow(wlq) * v0;
-        lqb += dspMath::WidenHigh(wlq) * v1;
-        rqa += dspMath::WidenLow(wrq) * v0;
-        rqb += dspMath::WidenHigh(wrq) * v1;
-    };
-    for (int group = 0; group < count; group += ModeBank::lanes)
-    {
-        stepHalf(group, l0, l1, r0, r1, lq0, lq1, rq0, rq1);
-        stepHalf(group + 4, l2, l3, r2, r3, lq2, lq3, rq2, rq3);
-    }
-    const Double2 sl = (l0 + l2) + (l1 + l3);
-    const Double2 sr = (r0 + r2) + (r1 + r3);
-    const Double2 slq = (lq0 + lq2) + (lq1 + lq3);
-    const Double2 srq = (rq0 + rq2) + (rq1 + rq3);
-    left = sl[0] + sl[1];
-    right = sr[0] + sr[1];
-    leftQuadrature = slq[0] + slq[1];
-    rightQuadrature = srq[0] + srq[1];
-#else
-    for (int k = 0; k < count; k += 4)
-    {
-        const auto out = advance(k);
-        out.low.Store(y + k);
-        out.high.Store(y + k + 2);
-    }
-#endif
-#if defined(ACUKOTO_ENERGY_DIAGNOSTICS)
-    // Independently observe the modes' actual velocity and generalized input
-    // work, not the velocity the junction intended them to have. This catches
-    // a force added after the junction solve, and float summation roundoff.
-    bank.currentVelocity = {};
-    bank.inputPower = 0.0;
-    for (int k = 0; k < count; ++k)
-    {
-        bank.inputPower += static_cast<double>(drive[k]) * y[k];
-        for (std::size_t c = 0; c < barCoordinates; ++c)
-            bank.currentVelocity[c] += static_cast<double>(bank.participation[c][k]) * y[k];
-    }
-#endif
-    if (strike.shape)
-    {
-        strike.velocity = 0.0;
-        for (int k = 0; k < count; ++k)
-            strike.velocity += static_cast<double>(strike.shape[k]) * y[k];
-    }
-#if !(defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__)))
-    radiationSums(bank, left, right, leftQuadrature, rightQuadrature);
-#endif
-    // The pull on the bar, a few coordinates at a time over every group, so
-    // their lane sums stay in registers instead of all 26 spilling and each
-    // load of the states serves them all.
-    std::size_t c = 0;
-    for (; c + pullBlock <= barCoordinates; c += pullBlock)
-        pullOnBar<pullBlock>(bank, c, pull);
-    if constexpr (barCoordinates % pullBlock > 0)
-        pullOnBar<barCoordinates % pullBlock>(bank, c, pull);
-}
-
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
-
-// AVX2 that does not fuse a multiply and an add. When the whole file is
-// built with FMA (GCC, -march=x86-64-v3), GCC refuses to force a function
-// that has the file's target, widenAvx or std::array's accessors, inline
-// into one that turns FMA off; there the target keeps the file's FMA and
-// contraction is turned off for the function instead, which gives the same
-// unfused arithmetic.
-#if defined(__GNUC__) && !defined(__clang__) && defined(__FMA__)
-#define ACUKOTO_TARGET_AVX2_NO_FMA __attribute__((target("avx2"), optimize("fp-contract=off")))
-#else
-#define ACUKOTO_TARGET_AVX2_NO_FMA __attribute__((target("avx2,no-fma")))
-#endif
-
-// Four floats widened to four doubles, exactly. GCC 13 converts the generic
-// form in two halves through the stack, five instructions where its builtin
-// is one vcvtps2pd: in the FMA kernel's radiation sums that was a quarter
-// of the bank's instructions.
-typedef double WideAvx __attribute__((vector_size(32), aligned(8), may_alias));
-typedef float NarrowAvx __attribute__((vector_size(16), aligned(4), may_alias));
-// Both kernels call this helper. Keep its requirements at the lower
-// target even when Clang enables FMA for the whole translation unit.
-ACUKOTO_TARGET_AVX2_NO_FMA ACUKOTO_FORCE_INLINE WideAvx widenAvx(NarrowAvx f) noexcept
-{
-#if defined(__clang__)
-    return __builtin_convertvector(f, WideAvx);
-#else
-    return __builtin_ia32_cvtps2pd256(f);
-#endif
-}
-
-// Eight original float accumulation lanes, four-double oscillator vectors,
-// unchanged coordinate/reduction order, and no fused multiply-add. The
-// bank is not AVX aligned. Use attributed typedefs: Clang drops the smaller
-// alignment on a using-alias, incorrectly making an aligned load necessary.
-// The four microphone/quadrature weights share the same modal velocity.
-// Read it once per group instead of traversing the bank four times. Every
-// output retains its original eight accumulation lanes and 0..7 reduction;
-// only independent work is interleaved, with no fused multiply-add.
-ACUKOTO_TARGET_AVX2_NO_FMA void radiationSumsAvx(const ModeBank& bank,
-    double& left, double& right, double& leftQuadrature, double& rightQuadrature) noexcept
-{
-    typedef double V __attribute__((vector_size(32), aligned(8), may_alias));
-    typedef float F __attribute__((vector_size(16), aligned(4), may_alias));
-    static_assert(alignof(V) == 8 && alignof(F) == 4, "modal arrays require unaligned SIMD loads");
-    V l0 {}, l1 {}, r0 {}, r1 {}, lq0 {}, lq1 {}, rq0 {}, rq1 {};
-    for (int group = 0; group < bank.count; group += ModeBank::lanes)
-    {
-        const V y0 = *reinterpret_cast<const V*>(bank.y.data() + group);
-        const V y1 = *reinterpret_cast<const V*>(bank.y.data() + group + 4);
-        l0 += widenAvx(*reinterpret_cast<const F*>(bank.left.data() + group)) * y0;
-        l1 += widenAvx(*reinterpret_cast<const F*>(bank.left.data() + group + 4)) * y1;
-        r0 += widenAvx(*reinterpret_cast<const F*>(bank.right.data() + group)) * y0;
-        r1 += widenAvx(*reinterpret_cast<const F*>(bank.right.data() + group + 4)) * y1;
-        lq0 += widenAvx(*reinterpret_cast<const F*>(bank.leftQuadrature.data() + group)) * y0;
-        lq1 += widenAvx(*reinterpret_cast<const F*>(bank.leftQuadrature.data() + group + 4)) * y1;
-        rq0 += widenAvx(*reinterpret_cast<const F*>(bank.rightQuadrature.data() + group)) * y0;
-        rq1 += widenAvx(*reinterpret_cast<const F*>(bank.rightQuadrature.data() + group + 4)) * y1;
-    }
-    const auto reduce = [] (const V& a, const V& b) __attribute__((always_inline, target("avx2,no-fma")))
-    {
-        const V s = a + b;
-        return (s[0] + s[2]) + (s[1] + s[3]);
-    };
-    left = reduce(l0, l1);
-    right = reduce(r0, r1);
-    leftQuadrature = reduce(lq0, lq1);
-    rightQuadrature = reduce(rq0, rq1);
-}
-// 64 modes take eight of the sixteen registers as sums, 32 the rest of
-// the bank before single groups do.
-constexpr int driveBlockAvx = 8 * ModeBank::lanes;
-template <int width>
-ACUKOTO_TARGET_AVX2_NO_FMA void driveModesAvx(const ModeBank& bank, const float* share, int first, float* drive) noexcept
-{
-    typedef float V __attribute__((vector_size(32),aligned(4),may_alias));
-    static_assert(alignof(V)==4,"modal arrays require unaligned SIMD loads");
-    V sum[width/8] {};
-    for(std::size_t c=0;c<barCoordinates;++c)
-    {
-        const V* p=reinterpret_cast<const V*>(bank.participation[c].data()+first);
-        const V f {share[c],share[c],share[c],share[c],share[c],share[c],share[c],share[c]};
-        for(int v=0;v<width/8;++v)sum[v]+=p[v]*f;
-    }
-    for(int v=0;v<width/8;++v)
-        dspMath::MemCopy(drive+first+8*v,&sum[v],sizeof(V));
-}
-
-// The modes' pull on `coordinates` bar coordinates from `first`: each
-// coordinate's participations times the states, in lanes, then the lanes.
-// Nine sums, the state and a product stay in the sixteen registers, so
-// three passes over the bank serve all 26 coordinates; thirteen spill.
-constexpr std::size_t pullBlockAvx = 9;
-template <std::size_t coordinates>
-ACUKOTO_TARGET_AVX2_NO_FMA void pullOnBarAvx(const ModeBank& bank, std::size_t first, BarVector& pull) noexcept
-{
-    typedef float V __attribute__((vector_size(32),aligned(4),may_alias));
-    static_assert(alignof(V)==4,"modal arrays require unaligned SIMD loads");
-    V lane[coordinates] {};
-    for(int group=0;group<bank.count;group+=ModeBank::lanes)
-    {
-        const V state=*reinterpret_cast<const V*>(bank.pullState.data()+group);
-        for(std::size_t c=0;c<coordinates;++c)
-            lane[c]+=*reinterpret_cast<const V*>(bank.participation[first+c].data()+group)*state;
-    }
-    for(std::size_t c=0;c<coordinates;++c)
-    {
-        typedef float H __attribute__((vector_size(16)));
-        typedef double D __attribute__((vector_size(32)));
-        H low,high;
-        dspMath::MemCopy(&low,&lane[c],sizeof(H));
-        dspMath::MemCopy(&high,reinterpret_cast<const char*>(&lane[c])+sizeof(H),sizeof(H));
-        const D sum=widenAvx(low)+widenAvx(high);
-        pull[first+c]=(sum[0]+sum[1])+(sum[2]+sum[3]);
-    }
-}
-
-// Runs the bank's modes one sample on under the force on the bar (and a
-// hand's, if one strikes). Returns what they radiate to each microphone (in
-// phase and in quadrature) and their pull on the bar's next velocity.
-ACUKOTO_TARGET_AVX2_NO_FMA void runModesAvx(ModeBank& bank, const BarVector& force, StrikeDrive& strike, double& left, double& right,
-              double& leftQuadrature, double& rightQuadrature, BarVector& pull) noexcept
-{
-    const int count = bank.count;
-    // Each mode's generalized force. A block of modes takes every
-    // coordinate in turn, so its sums stay in registers instead of going
-    // through memory once per coordinate; each still adds the coordinates
-    // in order, so the result is the same to the bit.
-    float share[barCoordinates];
-    for (std::size_t c = 0; c < barCoordinates; ++c)
-        share[c] = static_cast<float>(force[c]);
-    float* drive = bank.drive.data();
-    int first = 0;
-    for (; first + driveBlockAvx <= count; first += driveBlockAvx)
-        driveModesAvx<driveBlockAvx>(bank, share, first, drive);
-    if (first + driveBlockAvx / 2 <= count)
-    {
-        driveModesAvx<driveBlockAvx / 2>(bank, share, first, drive);
-        first += driveBlockAvx / 2;
-    }
-    for (; first < count; first += ModeBank::lanes)
-        driveModesAvx<ModeBank::lanes>(bank, share, first, drive);
-    if (strike.shape)
-    {
-        const auto share = static_cast<float>(strike.force);
-        for (int k = 0; k < count; ++k)
-            drive[k] += strike.shape[k] * share;
-    }
-    // Plain pointers: the compiler vectorizes these loops only when it can
-    // see which arrays the stores leave alone.
-    const double* b0 = bank.b0.data();
-    const double* a1 = bank.a1.data();
-    const double* a2 = bank.a2.data();
-    double* s1 = bank.s1.data();
-    double* s2 = bank.s2.data();
-    float* pullState = bank.pullState.data();
-    double* y = bank.y.data();
-    typedef double D __attribute__((vector_size(32),aligned(8),may_alias));
-    typedef float F __attribute__((vector_size(16),aligned(4),may_alias));
-    static_assert(alignof(D)==8&&alignof(F)==4,"modal arrays require unaligned SIMD loads");
-    for(int k=0;k<count;k+=4)
-    {
-        const D x=*reinterpret_cast<const D*>(b0+k)
-            *widenAvx(*reinterpret_cast<const F*>(drive+k));
-        const D velocity=x+*reinterpret_cast<const D*>(s1+k);
-        const D next=*reinterpret_cast<const D*>(s2+k)-*reinterpret_cast<const D*>(a1+k)*velocity;
-        *reinterpret_cast<D*>(s2+k)=-x-*reinterpret_cast<const D*>(a2+k)*velocity;
-        *reinterpret_cast<D*>(s1+k)=next;
-        *reinterpret_cast<D*>(y+k)=velocity;
-        *reinterpret_cast<F*>(pullState+k)=__builtin_convertvector(next,F);
-    }
-#if defined(ACUKOTO_ENERGY_DIAGNOSTICS)
-    // Independently observe the modes' actual velocity and generalized input
-    // work, not the velocity the junction intended them to have. This catches
-    // a force added after the junction solve, and float summation roundoff.
-    bank.currentVelocity = {};
-    bank.inputPower = 0.0;
-    for (int k = 0; k < count; ++k)
-    {
-        bank.inputPower += static_cast<double>(drive[k]) * y[k];
-        for (std::size_t c = 0; c < barCoordinates; ++c)
-            bank.currentVelocity[c] += static_cast<double>(bank.participation[c][k]) * y[k];
-    }
-#endif
-    if (strike.shape)
-    {
-        strike.velocity = 0.0;
-        for (int k = 0; k < count; ++k)
-            strike.velocity += static_cast<double>(strike.shape[k]) * y[k];
-    }
-    radiationSumsAvx(bank, left, right, leftQuadrature, rightQuadrature);
-    // The pull on the bar, a few coordinates at a time over every group, so
-    // their lane sums stay in registers instead of all 26 spilling and each
-    // load of the states serves them all.
-    std::size_t c = 0;
-    for (; c + pullBlockAvx <= barCoordinates; c += pullBlockAvx)
-        pullOnBarAvx<pullBlockAvx>(bank, c, pull);
-    if constexpr (barCoordinates % pullBlockAvx > 0)
-        pullOnBarAvx<barCoordinates % pullBlockAvx>(bank, c, pull);
-}
-
-// The same step with the drive and the pull as fused multiply-adds, for CPUs
-// with FMA3: half the arithmetic of the bank's two 26 x modes products, where
-// most of its time goes. Each sum keeps its order and lanes but rounds once
-// per term instead of twice, so it is no longer the portable bank's to the
-// bit: in AcukotoCpuProbe's dense and gesture playing the output moved by
-// rounding only, 135 dB or more under the signal and at most one 24-bit step
-// (Docs/benchmarks/cpu-fma-2026-11-09.md). ModalRadiationTests holds it to
-// the portable bank's rounding.
-template <int width>
-__attribute__((target("avx2,fma"))) void driveModesFma(const ModeBank& bank, const float* share, int first, float* drive) noexcept
-{
-    typedef float V __attribute__((vector_size(32),aligned(4),may_alias));
-    V sum[width/8] {};
-    // Unrolled as driveModes is: GCC 13 kept the coordinate loop, a third of
-    // this kernel's instructions.
-#if defined(__clang__)
-#pragma unroll
-#else
-#pragma GCC unroll 26
-#endif
-    for(std::size_t c=0;c<barCoordinates;++c)
-    {
-        const V* p=reinterpret_cast<const V*>(bank.participation[c].data()+first);
-        const V f {share[c],share[c],share[c],share[c],share[c],share[c],share[c],share[c]};
-        for(int v=0;v<width/8;++v)sum[v]=__builtin_ia32_vfmaddps256(p[v],f,sum[v]);
-    }
-    for(int v=0;v<width/8;++v)
-        dspMath::MemCopy(drive+first+8*v,&sum[v],sizeof(V));
-}
-
-// Fourteen registers hold thirteen coordinates' sums and the states (the
-// fused product needs none of its own), so two passes over the bank serve
-// all 26 where the unfused kernel takes three. The eight lanes of each sum
-// are added in double as pairs, not 0..7 in turn: a rounding of the double
-// sum, 1e-16 of it, for a quarter of the reduction's instructions.
-constexpr std::size_t pullBlockFma = 13;
-template <std::size_t coordinates>
-__attribute__((target("avx2,fma"))) void pullOnBarFma(const ModeBank& bank, std::size_t first, BarVector& pull) noexcept
-{
-    typedef float V __attribute__((vector_size(32),aligned(4),may_alias));
-    typedef float H __attribute__((vector_size(16)));
-    typedef double D __attribute__((vector_size(32)));
-    V lane[coordinates] {};
-    for(int group=0;group<bank.count;group+=ModeBank::lanes)
-    {
-        const V state=*reinterpret_cast<const V*>(bank.pullState.data()+group);
-        for(std::size_t c=0;c<coordinates;++c)
-            lane[c]=__builtin_ia32_vfmaddps256(*reinterpret_cast<const V*>(bank.participation[first+c].data()+group),state,lane[c]);
-    }
-    for(std::size_t c=0;c<coordinates;++c)
-    {
-        H low,high;
-        dspMath::MemCopy(&low,&lane[c],sizeof(H));
-        dspMath::MemCopy(&high,reinterpret_cast<const char*>(&lane[c])+sizeof(H),sizeof(H));
-        const D sum=widenAvx(low)+widenAvx(high);
-        pull[first+c]=(sum[0]+sum[1])+(sum[2]+sum[3]);
-    }
-}
-
-// runModesAvx with the fused drive and pull, and the modes' step and their
-// radiation in one pass: each group of eight modes takes its step and adds
-// its velocities to the four microphone sums while they are in registers,
-// as fused multiply-adds, instead of stepping the whole bank and reading
-// every velocity back for sums of separate products. The step's operations
-// are spelled out as GCC 13 fused the plain expressions through 0.25.7
-// (b0 d + s1, s2 - a1 v, -b0 d - (a2 v)), so the modes and their pull are
-// that build's to the bit on every compiler; the microphone sums round once
-// per term instead of twice, 165 dB or more under the signal
-// (Docs/benchmarks/cpu-consolidation-2026-11-09.md).
-__attribute__((target("avx2,fma"))) void runModesFma(ModeBank& bank, const BarVector& force, StrikeDrive& strike, double& left, double& right,
-              double& leftQuadrature, double& rightQuadrature, BarVector& pull) noexcept
-{
-    const int count = bank.count;
-    float share[barCoordinates];
-    for (std::size_t c = 0; c < barCoordinates; ++c)
-        share[c] = static_cast<float>(force[c]);
-    float* drive = bank.drive.data();
-    int first = 0;
-    for (; first + driveBlockAvx <= count; first += driveBlockAvx)
-        driveModesFma<driveBlockAvx>(bank, share, first, drive);
-    if (first + driveBlockAvx / 2 <= count)
-    {
-        driveModesFma<driveBlockAvx / 2>(bank, share, first, drive);
-        first += driveBlockAvx / 2;
-    }
-    for (; first < count; first += ModeBank::lanes)
-        driveModesFma<ModeBank::lanes>(bank, share, first, drive);
-    if (strike.shape)
-    {
-        const auto share = static_cast<float>(strike.force);
-        for (int k = 0; k < count; ++k)
-            drive[k] += strike.shape[k] * share;
-    }
-    typedef double D __attribute__((vector_size(32),aligned(8),may_alias));
-    typedef float F __attribute__((vector_size(16),aligned(4),may_alias));
-    D l0 {}, l1 {}, r0 {}, r1 {}, lq0 {}, lq1 {}, rq0 {}, rq1 {};
-    // Four modes: the step, then their share of each microphone's sum.
-    const auto step = [&bank] (int k, D& l, D& r, D& lq, D& rq) __attribute__((always_inline, target("avx2,fma")))
-    {
-        const D d = widenAvx(*reinterpret_cast<const F*>(bank.drive.data() + k));
-        const D b0 = *reinterpret_cast<const D*>(bank.b0.data() + k);
-        const D velocity = __builtin_ia32_vfmaddpd256(b0, d, *reinterpret_cast<const D*>(bank.s1.data() + k));
-        const D next = __builtin_ia32_vfmaddpd256(-*reinterpret_cast<const D*>(bank.a1.data() + k), velocity,
-                                                  *reinterpret_cast<const D*>(bank.s2.data() + k));
-        const D ringing = *reinterpret_cast<const D*>(bank.a2.data() + k) * velocity;
-        *reinterpret_cast<D*>(bank.s2.data() + k) = __builtin_ia32_vfmaddpd256(-b0, d, -ringing);
-        *reinterpret_cast<D*>(bank.s1.data() + k) = next;
-        *reinterpret_cast<D*>(bank.y.data() + k) = velocity;
-        *reinterpret_cast<F*>(bank.pullState.data() + k) = __builtin_convertvector(next, F);
-        l = __builtin_ia32_vfmaddpd256(widenAvx(*reinterpret_cast<const F*>(bank.left.data() + k)), velocity, l);
-        r = __builtin_ia32_vfmaddpd256(widenAvx(*reinterpret_cast<const F*>(bank.right.data() + k)), velocity, r);
-        lq = __builtin_ia32_vfmaddpd256(widenAvx(*reinterpret_cast<const F*>(bank.leftQuadrature.data() + k)), velocity, lq);
-        rq = __builtin_ia32_vfmaddpd256(widenAvx(*reinterpret_cast<const F*>(bank.rightQuadrature.data() + k)), velocity, rq);
-    };
-    for (int k = 0; k < count; k += ModeBank::lanes)
-    {
-        step(k, l0, r0, lq0, rq0);
-        step(k + 4, l1, r1, lq1, rq1);
-    }
-    const auto total = [] (const D& a, const D& b) __attribute__((always_inline, target("avx2,fma")))
-    {
-        const D sum = a + b;
-        return (sum[0] + sum[2]) + (sum[1] + sum[3]);
-    };
-    left = total(l0, l1);
-    right = total(r0, r1);
-    leftQuadrature = total(lq0, lq1);
-    rightQuadrature = total(rq0, rq1);
-#if defined(ACUKOTO_ENERGY_DIAGNOSTICS)
-    const double* y = bank.y.data();
-    bank.currentVelocity = {};
-    bank.inputPower = 0.0;
-    for (int k = 0; k < count; ++k)
-    {
-        bank.inputPower += static_cast<double>(drive[k]) * y[k];
-        for (std::size_t c = 0; c < barCoordinates; ++c)
-            bank.currentVelocity[c] += static_cast<double>(bank.participation[c][k]) * y[k];
-    }
-#endif
-    if (strike.shape)
-    {
-        strike.velocity = 0.0;
-        for (int k = 0; k < count; ++k)
-            strike.velocity += static_cast<double>(strike.shape[k]) * bank.y[static_cast<std::size_t>(k)];
-    }
-    std::size_t c = 0;
-    for (; c + pullBlockFma <= barCoordinates; c += pullBlockFma)
-        pullOnBarFma<pullBlockFma>(bank, c, pull);
-    if constexpr (barCoordinates % pullBlockFma > 0)
-        pullOnBarFma<barCoordinates % pullBlockFma>(bank, c, pull);
-}
-
-#endif
-
 using BarMatrix = protocodus::dsp::modal::BridgeMatrix<barCoordinates>;
 using protocodus::dsp::modal::BridgeSimd;
-constexpr auto barProducts = protocodus::dsp::modal::BridgeProducts::Separate;
+[[maybe_unused]] constexpr auto barProducts = protocodus::dsp::modal::BridgeProducts::Separate;
 
 // Standard normal (Box-Muller), cut at three deviations. Preserved over
 // Ziggurat because AcukotoPresets/KeyTouches/Strikes touch tables are
@@ -3920,14 +2717,6 @@ int designBody(const InstrumentSpec& instrument, int stringCount, double fs, Bod
     return count;
 }
 
-ACUKOTO_NOINLINE void recomputeModalPast(const ModeBank& bank, BarVector& modalPast) noexcept
-{
-    modalPast = {};
-    for (std::size_t c = 0; c < barCoordinates; ++c)
-        for (int k = 0; k < bank.count; ++k)
-            modalPast[c] += bank.participation[c][static_cast<std::size_t>(k)] * bank.s1[static_cast<std::size_t>(k)];
-}
-
 } // namespace
 
 struct AcukotoEngine::State
@@ -3976,7 +2765,7 @@ struct AcukotoEngine::State
         // is read and written no further than roundTrip behind
         // squaresIndex, so that is all of it a clear zeroes (clearSquares).
         // In the gap beside ji, so that the voice is as large as it was
-        // (see Loop::longest).
+        // (see LoopPair::longest).
         int longestRoundTrip { delayCapacity - 1 };
         // The left hand's press behind the ji (oshide), as a pitch ratio: the
         // target and where the glide has reached.
@@ -3991,7 +2780,7 @@ struct AcukotoEngine::State
         // (setInstrument), which a key's press makes up (keyPress).
         double cents { 0.0 };
         // The pressing hand's force fluctuation, in standard deviations.
-        double pressWaver { 0.0 };
+        protocodus::dsp::control::OuProcess pressWaver {};
         // PlayingControls::handPress as a pitch ratio, where the hand has
         // reached on this string: 1 on every string but the hand's.
         double handRatio { 1.0 };
@@ -4162,7 +2951,6 @@ struct AcukotoEngine::State
     bool modalPastStale { false };
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
     bool fusedProcess { false };
-    decltype(&runModes) renderModes {runModes};
     BridgeSimd bridgeSimd { BridgeSimd::Portable };
 #endif
     int quietSamples { 0 };
@@ -4231,14 +3019,13 @@ struct AcukotoEngine::State
     std::array<BarVector, strikeKeys.size()> strikeMobility {};
 
     ModeBank bank {};
+    std::array<std::array<float, ModeBank::kCapacity>, strikeKeys.size()> strikeShape {};
     protocodus::dsp::reverbs::LongCaptureRoom room {};
     std::array<StringVoice, maxStrings> strings {};
     std::array<StringRings, maxStrings> stringRings {};
 
     // The left hand's own draws, so a press leaves the plucks' unchanged.
-    Random hand {};
-    double waverPole { 0.0 };
-    double waverNormalization { 1.0 };
+    dspMath::Random hand {};
     // The right hand's motor delay on its last timed stroke, in samples.
     double strokeDelay { 0.0 };
     std::array<double, maxStrings> notePress {};  // settled oshide press, semitones
@@ -4267,7 +3054,10 @@ struct AcukotoEngine::State
 #endif
 };
 
-AcukotoEngine::AcukotoEngine() : state_(std::make_unique<State>()) {}
+AcukotoEngine::AcukotoEngine() : state_(std::make_unique<State>())
+{
+    static_assert(alignof(State) <= 8, "Rack heap alignment requires alignof <= 8");
+}
 AcukotoEngine::~AcukotoEngine() = default;
 
 void AcukotoEngine::prepare(double sampleRate)
@@ -4281,16 +3071,11 @@ void AcukotoEngine::prepare(double sampleRate, const AcukotoEngine* prepared)
         ? sampleRate : 48000.0;
     state_->room.Prepare(sampleRate_, prepared ? &prepared->state_->room : nullptr);
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
-    state_->renderModes=dspMath::HasAvx2Fma()?runModesFma:dspMath::HasAvx2()?runModesAvx:runModes;
     state_->bridgeSimd = protocodus::dsp::modal::DetectBridgeSimd();
     state_->fusedProcess=dspMath::HasAvx2Fma();
 #endif
     state_->outputSmoothing = 1.0 - dspMath::Exp(-1.0 / (0.01 * sampleRate_));
     state_->bendSmoothing = 1.0 - dspMath::Exp(-controlPeriod / (0.01 * sampleRate_));
-    state_->waverPole = dspMath::Exp(-2.0 * pi * pressWaverHz * controlPeriod / sampleRate_);
-    // The one-pole's unit-variance normalization changes only with the rate.
-    // Like waverPole, reset retains it and prepare recomputes it.
-    state_->waverNormalization = fastSqrt(1.0 - state_->waverPole * state_->waverPole);
     if (stringCount_ > 0)
         setInstrument(state_->instrument);
 }
@@ -4302,7 +3087,7 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
     const double fs = sampleRate_;
     stringCount_ = std::clamp(instrument.stringCount, 1, maxStrings);
     s.random.Seed(0x5eed1ac0ffeeull);
-    s.hand.Seed(0x1ef7a11dull);
+    s.hand = dspMath::Random(0x1ef7a11dull);
 
     // ---- The body ---------------------------------------------------------
     const BodySpec& body = instrument.body;
@@ -4358,6 +3143,7 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
         State::StringVoice& voice = s.strings[static_cast<std::size_t>(index)];
         State::StringRings& rings = s.stringRings[static_cast<std::size_t>(index)];
         voice = {};
+        voice.pressWaver.Prepare(controlPeriod / fs, pressWaverHz);
         rings = {};
         const StringSpec& spec = instrument.strings[static_cast<std::size_t>(index)];
         voice.midiNote = spec.midiNote;
@@ -4499,30 +3285,37 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
                 s.strikeMobility[key][c] += mode.participation[c] * mode.b0 * mode.strike[key];
         }
     ModeBank& bank = s.bank;
-    bank = {};
+    bank.ClearAll();
+    bank.SetActiveDimensions(static_cast<std::size_t>(s.modeCount), barCoordinates);
+    s.strikeShape = {};
     for (int index = 0; index < s.modeCount; ++index)
     {
         const Mode& mode = s.modes[static_cast<std::size_t>(index)];
-        const auto k = static_cast<std::size_t>(bank.count++);
-        for (std::size_t c = 0; c < barCoordinates; ++c)
-            bank.participation[c][k] = static_cast<float>(mode.participation[c]);
+        const auto k = static_cast<std::size_t>(index);
+        const double root = mode.b0 > 0.0 ? fastSqrt(mode.b0) : 0.0;
         for (std::size_t key = 0; key < strikeKeys.size(); ++key)
-            bank.strike[key][k] = mode.strike[key];
-        bank.b0[k] = mode.b0;
-        bank.a1[k] = mode.a1;
-        bank.a2[k] = mode.a2;
+            s.strikeShape[key][k] = static_cast<float>(root * mode.strike[key]);
         // Its share of the volume acceleration (process()) carries the
         // k / 2fs of its bilinear design, k = w / tan(w / 2fs), so the shared
         // differentiator, j tan(w / 2fs), gives it j w / 2fs; the part in
         // quadrature takes its j from PhaseNetwork.
         const double omega = 2.0 * pi * mode.frequency;
         const double warp = omega / dspMath::Tan(omega / (2.0 * fs)) / (2.0 * fs);
-        bank.left[k] = static_cast<float>(mode.radiationLeft * warp);
-        bank.right[k] = static_cast<float>(mode.radiationRight * warp);
-        bank.leftQuadrature[k] = static_cast<float>(mode.radiationLeftQuadrature * warp);
-        bank.rightQuadrature[k] = static_cast<float>(mode.radiationRightQuadrature * warp);
+        bank.SetMode(k, mode.b0, mode.a1, mode.a2,
+                     mode.participation.data(), barCoordinates,
+                     mode.radiationLeft * warp, mode.radiationRight * warp,
+                     0.0, 0.0, true);
+        bank.SetModeQuadrature(k,
+                               mode.radiationLeftQuadrature * warp,
+                               mode.radiationRightQuadrature * warp,
+                               true);
     }
-    bank.count = (bank.count + ModeBank::lanes - 1) / ModeBank::lanes * ModeBank::lanes;
+    std::array<bool, ModeBank::kGroups> keepResting {};
+    keepResting.fill(true);
+    bank.FinalizeGroups(keepResting.data());
+#if defined(ACUKOTO_DISABLE_AVX2)
+    bank.SetUseAvx2Fma(false);
+#endif
     // Both stretches of a string meet at its ji, each a wave impedance.
     BarMatrix zg {};
     for (int index = 0; index < stringCount_; ++index)
@@ -4612,6 +3405,12 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
             };
             const double omega0 = 2.0 * pi * f0 / fs;
             const double lead0 = reflectionLead(f0);
+            const auto allpassLag = [](int order, double c1, double c2, double omega) noexcept
+            {
+                return order == 1
+                    ? protocodus::dsp::filters::FirstOrderAllpassLag(c1, omega)
+                    : protocodus::dsp::filters::Thiran2PhaseLag(c1, c2, omega);
+            };
             // Both planes have the same loss and dispersion filters and use
             // the mean reflection lead. Solve one line for the pair.
             LoopDesign& loop = planes[0];
@@ -4698,7 +3497,7 @@ void AcukotoEngine::reset() noexcept
         applyPitch(index);
         voice.pressTarget = voice.pressRatio = voice.pressFrom = 1.0;
         voice.pressPeriods = voice.pressElapsed = 0;
-        voice.pressWaver = 0.0;
+        voice.pressWaver.Reset();
         voice.handRatio = 1.0;
         voice.loopRatio = 1.0;
         s.notePress[static_cast<std::size_t>(index)] = 0.0;
@@ -4726,8 +3525,7 @@ void AcukotoEngine::reset() noexcept
     s.lastPlucked = -1;
     s.strokeDelay = 0.0;
     s.momentClock = -1;
-    s.bank.s1.fill(0.0);
-    s.bank.s2.fill(0.0);
+    s.bank.Reset();
     s.modalPast = {};
     s.modalPastStale = false;
     s.strike.active = false;
@@ -4740,7 +3538,7 @@ void AcukotoEngine::reset() noexcept
     s.quietSamples = 0;
     s.controlCountdown = 0;
     s.random.Seed(0x5eed1ac0ffeeull);
-    s.hand.Seed(0x1ef7a11dull);
+    s.hand = dspMath::Random(0x1ef7a11dull);
     s.bend = s.bendTarget;
     s.handString = -1;
     s.output = s.outputTarget;
@@ -5947,24 +4745,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
     }
     voice.squaresSum = History::EnergySum(rings.squares.data(), voice.squaresIndex, voice.roundTrip);
     voice.energy = voice.squaresSum / voice.roundTrip;
-    ModeBank& bank = s.bank;
-    const auto c0 = static_cast<std::size_t>(voice.ji);
-    const std::size_t c1 = voice.tipCoordinate();
-    const double preload0 = preload[c0];
-    const double preload1 = preload[c1];
-    const float* p0 = bank.participation[c0].data();
-    const float* p1 = bank.participation[c1].data();
-    for (int k = 0; k < bank.count; ++k)
-    {
-        const auto m = static_cast<std::size_t>(k);
-        double modal = static_cast<double>(p0[m]) * preload0;
-        modal += static_cast<double>(p1[m]) * preload1;
-        if (modal == 0.0)
-            modal = 0.0;
-        modal *= bank.b0[m];
-        bank.s1[m] -= modal;
-        bank.s2[m] -= modal;
-    }
+    s.bank.Preload(preload.data(), barCoordinates);
     s.modalPastStale = true;
 }
 
@@ -6078,8 +4859,7 @@ ACUKOTO_NOINLINE void AcukotoEngine::sleep() noexcept
             voice.dampingDirty = true;
         }
     }
-    s.bank.s1.fill(0.0);
-    s.bank.s2.fill(0.0);
+    s.bank.Reset();
     s.modalPast = {};
     s.modalPastStale = false;
     s.strike.active = false;
@@ -6187,15 +4967,14 @@ ACUKOTO_NOINLINE void AcukotoEngine::runControlTick() noexcept
         double press = voice.pressRatio;
         if (voice.pressTarget > 1.0 || voice.pressRatio > 1.0 + 1.0e-9)
         {
-            // A unit-variance one-pole of the hand's draws.
-            voice.pressWaver = s.waverPole * voice.pressWaver
-                             + s.waverNormalization * s.hand.ClippedGaussian();
+            // A unit-variance Ornstein-Uhlenbeck process of the hand's draws.
+            const double waver = voice.pressWaver.Next(1.0, s.hand);
             press = fastSqrt(1.0 + (press * press - 1.0)
-                                 * (1.0 + 2.0 * pressForceSpread * voice.pressWaver));
+                                 * std::max(0.0, 1.0 + 2.0 * pressForceSpread * waver));
         }
         else
         {
-            voice.pressWaver = 0.0;
+            voice.pressWaver.Reset();
         }
         // The hand's press follows it as the bend does.
         voice.handRatio += ((index == s.handString ? s.handTarget : 1.0) - voice.handRatio)
@@ -6276,13 +5055,15 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
         ModeBank& bank = s.bank;
         if (s.modalPastStale)
         {
-            recomputeModalPast(bank, s.modalPast);
+            bank.ComputePull(s.modalPast.data(), barCoordinates);
             s.modalPastStale = false;
         }
         // A hand in contact with the body: it closes on the surface at its own
         // speed less the surface's, the Hertzian spring pushes back, and what
         // it pushes with goes into the modes at its place.
-        StrikeDrive hand;
+        const float* strikeShape = nullptr;
+        double strikeForce = 0.0;
+        double strikeVelocity = 0.0;
         State::Strike& hit = s.strike;
         if (hit.active)
         {
@@ -6299,8 +5080,8 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
                 const double elastic = fist.stiffness * hit.depth * fastSqrt(hit.depth);
                 const double push = std::max(0.0, elastic * (1.0 + hit.damping * closing));
                 hit.handVelocity -= push / (fist.mass * sampleRate_);
-                hand.shape = bank.strike[static_cast<std::size_t>(hit.key)].data();
-                hand.force = -push;
+                strikeShape = s.strikeShape[static_cast<std::size_t>(hit.key)].data();
+                strikeForce = -push;
             }
         }
         // v = Y0 (drive - Zg v) + past + Y0_hand F_hand. The modes and
@@ -6315,9 +5096,9 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
 #endif
         for (std::size_t i = 0; i < barCoordinates; ++i)
             rhs[i] += past[i];
-        if (hand.shape)
+        if (strikeShape)
             for (std::size_t i = 0; i < barCoordinates; ++i)
-                rhs[i] += s.strikeMobility[static_cast<std::size_t>(hit.key)][i] * hand.force;
+                rhs[i] += s.strikeMobility[static_cast<std::size_t>(hit.key)][i] * strikeForce;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
         const BarVector velocity = solve.ApplyColumnsDispatch(rhs, s.bridgeSimd);
 #else
@@ -6327,19 +5108,43 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
         for (std::size_t i = 0; i < barCoordinates; ++i)
             plateForce[i] = drive[i] - zg[i] * velocity[i];
 
-        double radiatedLeft, radiatedRight, quadratureLeft, quadratureRight;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
-        s.renderModes(bank, plateForce, hand, radiatedLeft, radiatedRight, quadratureLeft, quadratureRight, s.modalPast);
-#else
-        runModes(bank, plateForce, hand, radiatedLeft, radiatedRight, quadratureLeft, quadratureRight, s.modalPast);
+#if defined(ACUKOTO_ENERGY_DIAGNOSTICS)
+        std::array<double, maxModes> s1Before {};
+        for (int m = 0; m < s.modeCount; ++m)
+        {
+            const auto um = static_cast<std::size_t>(m);
+            s1Before[um] = bank.GetGroup(um / ModeBank::kLanes).s1[um % ModeBank::kLanes];
+        }
 #endif
-        if (hand.shape)
-            hit.surfaceVelocity = hand.velocity;
+        double radiatedLeft = 0.0, radiatedRight = 0.0, quadratureLeft = 0.0, quadratureRight = 0.0;
+        bank.Process4(plateForce.data(), radiatedLeft, radiatedRight,
+                      quadratureLeft, quadratureRight, s.modalPast.data(),
+                      strikeShape, strikeForce, strikeShape ? &strikeVelocity : nullptr);
+        if (strikeShape)
+            hit.surfaceVelocity = strikeVelocity;
 
 #if defined(ACUKOTO_ENERGY_DIAGNOSTICS)
+        BarVector modalCurrentVelocity {};
+        double modalInputPower = 0.0;
+        if (!bank.IsSilent())
+        {
+            for (int m = 0; m < s.modeCount; ++m)
+            {
+                const auto um = static_cast<std::size_t>(m);
+                const auto& grp = bank.GetGroup(um / ModeBank::kLanes);
+                const std::size_t lane = um % ModeBank::kLanes;
+                const double yScaled = (s1Before[um] - grp.s2[lane]) / (1.0 + grp.a2[lane]);
+                const double sumScaled = yScaled - s1Before[um];
+                modalInputPower += sumScaled * yScaled;
+                const Mode& mode = s.modes[um];
+                const double root = mode.b0 > 0.0 ? fastSqrt(mode.b0) : 0.0;
+                for (std::size_t c = 0; c < barCoordinates; ++c)
+                    modalCurrentVelocity[c] += static_cast<double>(static_cast<float>(root * mode.participation[c])) * yScaled;
+            }
+        }
         auto& report = s.junctionEnergy;
         ++report.samples;
-        report.contactSamples += hand.shape != nullptr ? 1u : 0u;
+        report.contactSamples += strikeShape != nullptr ? 1u : 0u;
         double stringPower = 0.0, bodyStringPower = 0.0;
         for (int index = 0; index < count; ++index)
         {
@@ -6359,21 +5164,21 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
         }
         for (std::size_t c = 0; c < barCoordinates; ++c)
         {
-            bodyStringPower += plateForce[c] * bank.currentVelocity[c];
+            bodyStringPower += plateForce[c] * modalCurrentVelocity[c];
             report.maximumVelocityError = std::max(report.maximumVelocityError,
-                                                   dspMath::Abs(velocity[c] - bank.currentVelocity[c]));
-            report.maximumVelocity = std::max(report.maximumVelocity, dspMath::Abs(bank.currentVelocity[c]));
+                                                   dspMath::Abs(velocity[c] - modalCurrentVelocity[c]));
+            report.maximumVelocity = std::max(report.maximumVelocity, dspMath::Abs(modalCurrentVelocity[c]));
         }
-        const double handPower = hand.shape ? hand.force * hand.velocity : 0.0;
+        const double handPower = strikeShape ? strikeForce * strikeVelocity : 0.0;
         const double dt = 1.0 / sampleRate_;
         report.stringWork += dt * stringPower;
         report.bodyStringWork += dt * bodyStringPower;
         report.handWork += dt * handPower;
-        report.modalInputWork += dt * bank.inputPower;
+        report.modalInputWork += dt * modalInputPower;
         report.absoluteStringWork += dt * dspMath::Abs(stringPower);
         report.absoluteSourceWork += dt * (dspMath::Abs(bodyStringPower) + dspMath::Abs(handPower));
         report.absoluteJunctionResidual += dt * dspMath::Abs(stringPower - bodyStringPower);
-        report.absoluteModalResidual += dt * dspMath::Abs(bank.inputPower - bodyStringPower - handPower);
+        report.absoluteModalResidual += dt * dspMath::Abs(modalInputPower - bodyStringPower - handPower);
 #endif
 
         for (int index = 0; index < count; ++index)
@@ -6427,11 +5232,7 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
         // flush-to-zero off (the Rack sets none). Land on it once the rest
         // is far below hearing (1e-12 is -240 dB re a gain of 1).
         for (std::size_t i = 0; i < s.output.size(); ++i)
-        {
-            const double remaining = s.outputTarget[i] - s.output[i];
-            s.output[i] = fastAbs(remaining) < 1.0e-12 ? s.outputTarget[i]
-                                                       : s.output[i] + remaining * s.outputSmoothing;
-        }
+            s.output[i] = protocodus::dsp::control::SettlingGlide(s.output[i], s.outputTarget[i], s.outputSmoothing);
         // The room runs even unsent, so turning it up meets a live tail.
         double wetLeft = 0.0, wetRight = 0.0;
         s.room.Process(0.5 * (pressureLeft + pressureRight), wetLeft, wetRight);

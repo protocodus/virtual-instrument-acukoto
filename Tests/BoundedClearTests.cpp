@@ -102,35 +102,46 @@ void clearRingWraps()
         check(value == 0.0f, "clearRing beyond the ring's size");
 }
 
-// One loop alone, its cursor near either end of the ring: silence() and
-// reset() zero the line within reach() of the cursor they leave and no
-// further, and all of a pluck still on its way.
+// One loop pair alone, its cursor near either end of the ring: silence() and
+// reset() zero each lane within reach(lane) of the cursor they leave and no
+// further, and all of any pluck still on its way.
 void loopClearsWhatItSays()
 {
-    auto loop = std::make_unique<acukoto::Loop>();
-    loop->longest = 300;
-    loop->restLineDelay = 120.25;
+    auto pair = std::make_unique<acukoto::LoopPair>();
+    auto rings = std::make_unique<acukoto::LoopRings>();
+    auto cold = std::make_unique<acukoto::LoopCold>();
+    pair->longest = { 300, 340 };
+    cold->restLineDelay = { 120.25, 135.5 };
     for (bool reset : { false, true })
         for (int write : { 0, 17, acukoto::delayCapacity - 5 })
             for (int ahead : { 0, 1, 9, 700 })
             {
-                loop->line.fill(1.0f);
-                loop->write = write;
-                loop->pendingAhead = ahead;
-                for (int k = 0; k < ahead; ++k)
-                    loop->pending[static_cast<std::size_t>((write + k) & mask)] = 1.0f;
-                if (reset)
-                    loop->reset();
-                else
-                    loop->silence();
-                check(loop->write == (reset ? 0 : write) && loop->pendingAhead == 0, "a loop's cursor after its clear", reset, write);
-                for (int k = 0; k < acukoto::delayCapacity; ++k)
+                rings->line.fill({ 1.0f, 1.0f });
+                pair->write = write;
+                pair->pendingAhead = { ahead, ahead / 2 };
+                for (int lane = 0; lane < 2; ++lane)
                 {
-                    const int behind = (loop->write - 1 - k) & mask;
-                    check((loop->line[static_cast<std::size_t>(k)] == 0.0f) == (behind < loop->reach()),
-                          "a loop's line after its clear (reset, cursor, slot)", reset, write, k);
-                    check(loop->pending[static_cast<std::size_t>(k)] == 0.0f,
-                          "a loop's pending pluck after its clear (reset, cursor, ahead)", reset, write, ahead);
+                    const auto uLane = static_cast<std::size_t>(lane);
+                    for (int k = 0; k < pair->pendingAhead[uLane]; ++k)
+                        rings->pending[uLane][static_cast<std::size_t>((write + k) & mask)] = 1.0f;
+                }
+                if (reset)
+                    pair->reset(*rings, *cold);
+                else
+                    pair->silence(*rings);
+                check(pair->write == (reset ? 0 : write) && pair->pendingAhead[0] == 0 && pair->pendingAhead[1] == 0,
+                      "a loop's cursor after its clear", reset, write);
+                for (int lane = 0; lane < 2; ++lane)
+                {
+                    const auto uLane = static_cast<std::size_t>(lane);
+                    for (int k = 0; k < acukoto::delayCapacity; ++k)
+                    {
+                        const int behind = (pair->write - 1 - k) & mask;
+                        check((rings->line[static_cast<std::size_t>(k)][uLane] == 0.0f) == (behind < pair->reach(lane)),
+                              "a loop's line after its clear (reset, cursor, slot)", reset, write, k);
+                        check(rings->pending[uLane][static_cast<std::size_t>(k)] == 0.0f,
+                              "a loop's pending pluck after its clear (reset, cursor, ahead)", reset, write, ahead);
+                    }
                 }
             }
 }

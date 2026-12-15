@@ -1,9 +1,9 @@
-// Compare the paired SIMD loop directly with its retained scalar reference.
+// Compare the paired SIMD loop directly with its scalar lane-by-lane path.
 // Physical coefficients are shared by the two polarisations, as designPlanes,
 // updateDamping and pluck require; their delay, wave and filter history differ.
 // Exact bits are required: this optimization preserves each lane's operation
 // order, including pending-pluck consumption and damping ramp endpoints.
-// Include the implementation only in this test to reach the private Loop;
+// Include the implementation only in this test to reach the private LoopPair;
 // no test hooks or diagnostic work enter the shipping engine.
 #include "EngineTestImplementation.h"
 #include "DSP/AcukotoPresets.h"
@@ -35,309 +35,220 @@ bool same(const T& a, const T& b)
     return std::memcmp(&a, &b, sizeof(T)) == 0;
 }
 
-bool sameLoss(const acukoto::UnitDcSection& a, const acukoto::UnitDcSection& b)
+template <typename Loss>
+bool sameLoss(const Loss& a, const Loss& b)
 {
-    return same(a.previousInput, b.previousInput)
+    return a.active == b.active
+        && same(a.previousInput, b.previousInput)
         && same(a.previousDifference, b.previousDifference)
         && same(a.u1, b.u1) && same(a.u2, b.u2);
 }
 
-bool sameHistory(const acukoto::Loop& a, const acukoto::Loop& b)
+bool samePairHistory(const acukoto::LoopPair& a, const acukoto::LoopCold& coldA,
+                     const acukoto::LoopPair& b, const acukoto::LoopCold& coldB)
 {
-    return a.write == b.write && a.whole == b.whole
-        && a.firstOrder == b.firstOrder
+    bool ok = a.write == b.write
+        && a.whole == b.whole
+        && a.firstOrderMask == b.firstOrderMask
         && a.pendingAhead == b.pendingAhead
-        && same(a.fraction, b.fraction)
+        && same(coldA.fraction, coldB.fraction)
         && same(a.thiranA1, b.thiranA1) && same(a.thiranA2, b.thiranA2)
-        && same(a.tx1, b.tx1) && same(a.tx2, b.tx2)
-        && same(a.ty1, b.ty1) && same(a.ty2, b.ty2)
+        && same(a.thiran.x1, b.thiran.x1) && same(a.thiran.x2, b.thiran.x2)
+        && same(a.thiran.y1, b.thiran.y1) && same(a.thiran.y2, b.thiran.y2)
         && same(a.last, b.last)
         && same(a.dispersionState, b.dispersionState)
-        && same(a.pairState, b.pairState)
         && sameLoss(a.constantLoss, b.constantLoss)
         && sameLoss(a.bendingLoss, b.bendingLoss)
         && same(a.muteState, b.muteState)
-        && same(a.damping, b.damping)
-        && same(a.dampingTarget, b.dampingTarget)
-        && same(a.dampingStep, b.dampingStep);
-}
-
-void seed(acukoto::Loop& loop, int lane, int configuration)
-{
-    loop.write = acukoto::delayCapacity - 19;
-    loop.loopDelay = 88.0;
-    loop.restLineDelay = lane == 0 ? 73.25 : 81.875;
-    for (std::size_t i = 0; i < loop.line.size(); ++i)
-        loop.line[i] = static_cast<float>(static_cast<int>((i * 7 + lane * 13) % 31) - 15) / 512.0f;
-    loop.setLineDelay(loop.restLineDelay);
-    loop.tx1 += (lane + 1) / 128.0;
-    loop.tx2 -= (lane + 1) / 256.0;
-    loop.ty1 = (lane + 1) / 1024.0;
-    loop.ty2 = -(lane + 1) / 2048.0;
-    loop.dispersionStages = configuration == 0 ? 0 : (configuration == 1 ? 1 : acukoto::maxDispersionStages);
-    loop.dispersion = -0.375;
-    loop.dispersionPairs = configuration < 2 ? 0 : acukoto::dispersionPairs;
-    for (std::size_t i = 0; i < loop.dispersionState.size(); ++i)
-        loop.dispersionState[i] = (lane + 1) * (i + 1) / 65536.0;
-    for (std::size_t i = 0; i < loop.pair.size(); ++i)
-    {
-        loop.pair[i] = { -0.25, 0.125 };
-        loop.pairState[i] = { (lane + 1) * (i + 1) / 32768.0,
-                            -(lane + 1) * static_cast<double>(i + 1) / 65536.0 };
-    }
-    for (acukoto::UnitDcSection* loss : { &loop.constantLoss, &loop.bendingLoss })
-    {
-        loss->active = configuration != 0;
-        loss->c0 = 0.0625;
-        loss->c1 = -0.015625;
-        loss->a1 = -0.25;
-        loss->a2 = 0.03125;
-        loss->previousInput = (lane + 1) / 128.0;
-        loss->previousDifference = -(lane + 1) / 256.0;
-        loss->u1 = (lane + 1) / 512.0;
-        loss->u2 = -(lane + 1) / 1024.0;
-    }
-    // Also cover one active section while the other bypasses.
-    if (configuration == 1)
-        loop.bendingLoss.active = false;
-    loop.gain = 0.99609375;
-    loop.muteCoefficient = configuration == 3 ? 0.625 : 0.0;
-    loop.muteState = (lane + 1) / 256.0;
-    loop.pendingAhead = lane == 0 ? 47 : 0;
-    for (int k = 0; k < loop.pendingAhead; ++k)
-        loop.pending[static_cast<std::size_t>((loop.write + k) & (acukoto::delayCapacity - 1))]
-            = static_cast<float>((k % 9) - 4) / 256.0f;
-}
-
-bool sameLossPair(const acukoto::UnitDcSection& a, const acukoto::UnitDcSection& b,
-                  const acukoto::UnitDcPair& pair, std::uint8_t activeMask)
-{
-    const std::uint8_t expectedMask = static_cast<std::uint8_t>((a.active ? 1u : 0u) | (b.active ? 2u : 0u));
-    return activeMask == expectedMask
-        && same(a.previousInput, pair.previousInput[0]) && same(b.previousInput, pair.previousInput[1])
-        && same(a.previousDifference, pair.previousDifference[0]) && same(b.previousDifference, pair.previousDifference[1])
-        && same(a.u1, pair.u1[0]) && same(b.u1, pair.u1[1])
-        && same(a.u2, pair.u2[0]) && same(b.u2, pair.u2[1]);
-}
-
-bool samePairHistory(const acukoto::Loop& a, const acukoto::Loop& b,
-                     const acukoto::LoopPair& pair, const acukoto::LoopCold& cold)
-{
-    bool ok = a.write == pair.write && b.write == pair.write
-        && a.whole == pair.whole[0] && b.whole == pair.whole[1]
-        && a.firstOrder == ((pair.firstOrderMask & 1u) != 0)
-        && b.firstOrder == ((pair.firstOrderMask & 2u) != 0)
-        && a.pendingAhead == pair.pendingAhead[0] && b.pendingAhead == pair.pendingAhead[1]
-        && same(a.fraction, cold.fraction[0]) && same(b.fraction, cold.fraction[1])
-        && same(a.thiranA1, pair.thiranA1[0]) && same(b.thiranA1, pair.thiranA1[1])
-        && same(a.thiranA2, pair.thiranA2[0]) && same(b.thiranA2, pair.thiranA2[1])
-        && same(a.tx1, pair.tx1[0]) && same(b.tx1, pair.tx1[1])
-        && same(a.tx2, pair.tx2[0]) && same(b.tx2, pair.tx2[1])
-        && same(a.ty1, pair.ty1[0]) && same(b.ty1, pair.ty1[1])
-        && same(a.ty2, pair.ty2[0]) && same(b.ty2, pair.ty2[1])
-        && same(a.last, pair.last[0]) && same(b.last, pair.last[1])
-        && sameLossPair(a.constantLoss, b.constantLoss, pair.constantLoss, pair.constantLossMask)
-        && sameLossPair(a.bendingLoss, b.bendingLoss, pair.bendingLoss, pair.bendingLossMask)
-        && same(a.muteState, pair.muteState[0]) && same(b.muteState, pair.muteState[1])
-        && same(a.damping, pair.damping) && same(b.damping, pair.damping)
-        && same(a.dampingTarget, pair.dampingTarget) && same(b.dampingTarget, pair.dampingTarget)
-        && same(a.dampingStep, pair.dampingStep) && same(b.dampingStep, pair.dampingStep);
-    for (std::size_t s = 0; s < acukoto::maxDispersionStages && ok; ++s)
-        ok = same(a.dispersionState[s], pair.dispersionState[s][0])
-          && same(b.dispersionState[s], pair.dispersionState[s][1]);
+        && same(a.damping.value, b.damping.value)
+        && same(a.damping.target, b.damping.target)
+        && same(a.damping.step, b.damping.step)
+        && a.damping.remaining == b.damping.remaining;
     for (std::size_t k = 0; k < acukoto::dispersionPairs && ok; ++k)
-        ok = same(a.pairState[k][0], pair.pairState[k][0][0])
-          && same(b.pairState[k][0], pair.pairState[k][0][1])
-          && same(a.pairState[k][1], pair.pairState[k][1][0])
-          && same(b.pairState[k][1], pair.pairState[k][1][1]);
+    {
+        const auto& fa = a.pairFilters[k];
+        const auto& fb = b.pairFilters[k];
+        ok = same(fa.x1, fb.x1) && same(fa.x2, fb.x2)
+          && same(fa.y1, fb.y1) && same(fa.y2, fb.y2);
+    }
     return ok;
 }
 
-void copyToPair(const std::array<acukoto::Loop, 2>& src,
-                acukoto::LoopPair& dst, acukoto::LoopRings& rings, acukoto::LoopCold& cold)
+void seedPair(acukoto::LoopPair& pair, acukoto::LoopRings& rings, acukoto::LoopCold& cold, int configuration)
 {
-    dst = {};
+    pair = {};
     rings = {};
     cold = {};
-    dst.write = src[0].write;
-    dst.whole = { src[0].whole, src[1].whole };
-    dst.pendingAhead = { src[0].pendingAhead, src[1].pendingAhead };
-    dst.dispersionStages = src[0].dispersionStages;
-    dst.dispersionPairs = src[0].dispersionPairs;
-    dst.longest = { src[0].longest, src[1].longest };
-    dst.firstOrderMask = static_cast<std::uint8_t>((src[0].firstOrder ? 1u : 0u) | (src[1].firstOrder ? 2u : 0u));
-    dst.constantLossMask = static_cast<std::uint8_t>((src[0].constantLoss.active ? 1u : 0u) | (src[1].constantLoss.active ? 2u : 0u));
-    dst.bendingLossMask = static_cast<std::uint8_t>((src[0].bendingLoss.active ? 1u : 0u) | (src[1].bendingLoss.active ? 2u : 0u));
-    dst.thiranA1 = acukoto::Double2::Of(src[0].thiranA1, src[1].thiranA1);
-    dst.thiranA2 = acukoto::Double2::Of(src[0].thiranA2, src[1].thiranA2);
-    dst.tx1 = acukoto::Double2::Of(src[0].tx1, src[1].tx1);
-    dst.tx2 = acukoto::Double2::Of(src[0].tx2, src[1].tx2);
-    dst.ty1 = acukoto::Double2::Of(src[0].ty1, src[1].ty1);
-    dst.ty2 = acukoto::Double2::Of(src[0].ty2, src[1].ty2);
-    dst.dispersion = acukoto::Double2::Splat(src[0].dispersion);
-    for (std::size_t s = 0; s < acukoto::maxDispersionStages; ++s)
-        dst.dispersionState[s] = acukoto::Double2::Of(src[0].dispersionState[s], src[1].dispersionState[s]);
-    dst.pair = src[0].pair;
-    for (std::size_t k = 0; k < acukoto::dispersionPairs; ++k)
+    pair.write = acukoto::delayCapacity - 19;
+    cold.loopDelay = { 88.0, 88.0 };
+    cold.restLineDelay = { 73.25, 81.875 };
+    for (std::size_t i = 0; i < rings.line.size(); ++i)
+        for (int lane = 0; lane < 2; ++lane)
+            rings.line[i][static_cast<std::size_t>(lane)]
+                = static_cast<float>(static_cast<int>((i * 7 + static_cast<std::size_t>(lane) * 13) % 31) - 15) / 512.0f;
+    pair.setLineDelay(0, cold.restLineDelay[0], rings, cold);
+    pair.setLineDelay(1, cold.restLineDelay[1], rings, cold);
+    pair.thiran.x1 = acukoto::Double2::Of(pair.thiran.x1[0] + 1.0 / 128.0, pair.thiran.x1[1] + 2.0 / 128.0);
+    pair.thiran.x2 = acukoto::Double2::Of(pair.thiran.x2[0] - 1.0 / 256.0, pair.thiran.x2[1] - 2.0 / 256.0);
+    pair.thiran.y1 = acukoto::Double2::Of(1.0 / 1024.0, 2.0 / 1024.0);
+    pair.thiran.y2 = acukoto::Double2::Of(-1.0 / 2048.0, -2.0 / 2048.0);
+    pair.dispersionStages = configuration == 0 ? 0 : (configuration == 1 ? 1 : acukoto::maxDispersionStages);
+    pair.dispersion = acukoto::Double2::Splat(-0.375);
+    pair.dispersionPairs = configuration < 2 ? 0 : acukoto::dispersionPairs;
+    for (std::size_t i = 0; i < pair.dispersionState.size(); ++i)
+        pair.dispersionState[i] = acukoto::Double2::Of((i + 1) / 65536.0, 2.0 * (i + 1) / 65536.0);
+    for (std::size_t i = 0; i < pair.pair.size(); ++i)
     {
-        dst.pairState[k][0] = acukoto::Double2::Of(src[0].pairState[k][0], src[1].pairState[k][0]);
-        dst.pairState[k][1] = acukoto::Double2::Of(src[0].pairState[k][1], src[1].pairState[k][1]);
+        pair.pair[i] = { -0.25, 0.125 };
+        auto& pf = pair.pairFilters[i];
+        pf.x1 = acukoto::Double2::Of((i + 1) / 32768.0, 2.0 * (i + 1) / 32768.0);
+        pf.x2 = acukoto::Double2::Of(-(i + 1) / 65536.0, -2.0 * (i + 1) / 65536.0);
+        pf.y1 = acukoto::Double2::Of((i + 1) / 65536.0, 2.0 * (i + 1) / 65536.0);
+        pf.y2 = acukoto::Double2::Of(-(i + 1) / 131072.0, -2.0 * (i + 1) / 131072.0);
     }
-    const auto copyLoss = [](const acukoto::UnitDcSection& l0, const acukoto::UnitDcSection& l1, acukoto::UnitDcPair& out)
+    const auto initLoss = [&](auto& loss, bool active0, bool active1)
     {
-        out.c0 = acukoto::Double2::Of(l0.c0, l1.c0);
-        out.c1 = acukoto::Double2::Of(l0.c1, l1.c1);
-        out.a1 = acukoto::Double2::Of(l0.a1, l1.a1);
-        out.a2 = acukoto::Double2::Of(l0.a2, l1.a2);
-        out.previousInput = acukoto::Double2::Of(l0.previousInput, l1.previousInput);
-        out.previousDifference = acukoto::Double2::Of(l0.previousDifference, l1.previousDifference);
-        out.u1 = acukoto::Double2::Of(l0.u1, l1.u1);
-        out.u2 = acukoto::Double2::Of(l0.u2, l1.u2);
+        protocodus::dsp::filters::LossSectionDesign d0 {}, d1 {};
+        if (active0)
+        {
+            d0.gain = 1.0 - 0.0625;
+            d0.a1 = -0.25;
+            d0.a2 = 0.03125;
+            d0.n2 = d0.a2 - 0.015625;
+        }
+        if (active1)
+        {
+            d1.gain = 1.0 - 0.0625;
+            d1.a1 = -0.25;
+            d1.a2 = 0.03125;
+            d1.n2 = d1.a2 - 0.015625;
+        }
+        loss.DesignPair(d0, d1);
+        loss.previousInput = acukoto::Double2::Of(1.0 / 128.0, 2.0 / 128.0);
+        loss.previousDifference = acukoto::Double2::Of(-1.0 / 256.0, -2.0 / 256.0);
+        loss.u1 = acukoto::Double2::Of(1.0 / 512.0, 2.0 / 512.0);
+        loss.u2 = acukoto::Double2::Of(-1.0 / 1024.0, -2.0 / 1024.0);
     };
-    copyLoss(src[0].constantLoss, src[1].constantLoss, dst.constantLoss);
-    copyLoss(src[0].bendingLoss, src[1].bendingLoss, dst.bendingLoss);
-    dst.muteState = acukoto::Double2::Of(src[0].muteState, src[1].muteState);
-    dst.last = acukoto::Double2::Of(src[0].last, src[1].last);
-    dst.muteCoefficient = src[0].muteCoefficient;
-    dst.gain = src[0].gain;
-    dst.damping = src[0].damping;
-    dst.dampingTarget = src[0].dampingTarget;
-    dst.dampingStep = src[0].dampingStep;
-    dst.muteDelay = src[0].muteDelay;
-    cold.fraction = { src[0].fraction, src[1].fraction };
-    cold.restLineDelay = { src[0].restLineDelay, src[1].restLineDelay };
-    cold.loopDelay = { src[0].loopDelay, src[1].loopDelay };
-    for (std::size_t i = 0; i < acukoto::delayCapacity; ++i)
-    {
-        rings.line[i][0] = src[0].line[i];
-        rings.line[i][1] = src[1].line[i];
-        rings.pending[0][i] = src[0].pending[i];
-        rings.pending[1][i] = src[1].pending[i];
-    }
+    initLoss(pair.constantLoss, configuration != 0, configuration != 0);
+    initLoss(pair.bendingLoss, configuration >= 2, configuration >= 2);
+    // Also cover asymmetric loss design when one lane is active and the other bypasses.
+    if (configuration == 1)
+        initLoss(pair.bendingLoss, true, false);
+    pair.gain = 0.99609375;
+    pair.muteCoefficient = configuration == 3 ? 0.625 : 0.0;
+    pair.muteState = acukoto::Double2::Of(1.0 / 256.0, 2.0 / 256.0);
+    pair.pendingAhead = { 47, 0 };
+    for (int k = 0; k < pair.pendingAhead[0]; ++k)
+        rings.pending[0][static_cast<std::size_t>((pair.write + k) & (acukoto::delayCapacity - 1))]
+            = static_cast<float>((k % 9) - 4) / 256.0f;
 }
 
 void exercise(int configuration, bool shortLines)
 {
     // Delay buffers are large; the production engine also keeps them off-stack.
-    auto scalar = std::make_unique<std::array<acukoto::Loop, 2>>();
-    auto paired = std::make_unique<std::array<acukoto::Loop, 2>>();
-    auto colocated = std::make_unique<acukoto::LoopPair>();
-    auto colocatedRings = std::make_unique<acukoto::LoopRings>();
-    auto colocatedCold = std::make_unique<acukoto::LoopCold>();
-    seed((*scalar)[0], 0, configuration);
-    seed((*scalar)[1], 1, configuration);
+    auto scalar = std::make_unique<acukoto::LoopPair>();
+    auto scalarRings = std::make_unique<acukoto::LoopRings>();
+    auto scalarCold = std::make_unique<acukoto::LoopCold>();
+    auto simd = std::make_unique<acukoto::LoopPair>();
+    auto simdRings = std::make_unique<acukoto::LoopRings>();
+    auto simdCold = std::make_unique<acukoto::LoopCold>();
+    seedPair(*scalar, *scalarRings, *scalarCold, configuration);
     if (shortLines)
     {
-        (*scalar)[0].setLineDelay(1.4);
-        (*scalar)[1].setLineDelay(2.1);
+        scalar->setLineDelay(0, 1.4, *scalarRings, *scalarCold);
+        scalar->setLineDelay(1, 2.1, *scalarRings, *scalarCold);
     }
-    *paired = *scalar;
-    copyToPair(*scalar, *colocated, *colocatedRings, *colocatedCold);
+    *simd = *scalar;
+    *simdRings = *scalarRings;
+    *simdCold = *scalarCold;
     bool okay = true;
     int sample = 0;
     for (; sample < 1024 && okay; ++sample)
     {
-        for (auto* loops : { scalar.get(), paired.get() })
-        {
-            if (sample == 0 || sample == 199 || sample == 411)
-                for (auto& loop : *loops)
-                    loop.setDamping(sample == 0 ? 0.375 : (sample == 199 ? 0.9375 : 0.9375));
-            if (sample == 93 || sample == 251 || sample == 500)
-                for (int lane = 0; lane < 2; ++lane)
-                    (*loops)[static_cast<std::size_t>(lane)].setLineDelay(
-                        (lane == 0 ? 73.25 : 81.875) + (sample == 93 ? 0.03125 : (sample == 251 ? 2.5 : -1.25)));
-            if (shortLines && sample % 31 == 0)
-                for (int lane = 0; lane < 2; ++lane)
-                    (*loops)[static_cast<std::size_t>(lane)].setLineDelay(
-                        1.01 + ((sample / 31 + lane * 3) % 17) * 0.45);
-            if (sample == 137)
-            {
-                // The other plane receives a new excitation while its partner
-                // has already consumed its entire pending wave.
-                auto& loop = (*loops)[1];
-                loop.pendingAhead = 61;
-                for (int k = 0; k < loop.pendingAhead; ++k)
-                    loop.pending[static_cast<std::size_t>((loop.write + k) & (acukoto::delayCapacity - 1))]
-                        = static_cast<float>((k % 7) - 3) / 512.0f;
-            }
-            if (sample == 711)
-                for (auto& loop : *loops)
-                    loop.reset();
-        }
         if (sample == 0 || sample == 199 || sample == 411)
-            colocated->setDamping(sample == 0 ? 0.375 : (sample == 199 ? 0.9375 : 0.9375), *colocatedCold);
+        {
+            const double damp = sample == 0 ? 0.375 : 0.9375;
+            scalar->setDamping(damp, *scalarCold);
+            simd->setDamping(damp, *simdCold);
+        }
         if (sample == 93 || sample == 251 || sample == 500)
+        {
             for (int lane = 0; lane < 2; ++lane)
-                colocated->setLineDelay(lane,
-                    (lane == 0 ? 73.25 : 81.875) + (sample == 93 ? 0.03125 : (sample == 251 ? 2.5 : -1.25)),
-                    *colocatedRings, *colocatedCold);
+            {
+                const double d = (lane == 0 ? 73.25 : 81.875) + (sample == 93 ? 0.03125 : (sample == 251 ? 2.5 : -1.25));
+                scalar->setLineDelay(lane, d, *scalarRings, *scalarCold);
+                simd->setLineDelay(lane, d, *simdRings, *simdCold);
+            }
+        }
         if (shortLines && sample % 31 == 0)
+        {
             for (int lane = 0; lane < 2; ++lane)
-                colocated->setLineDelay(lane, 1.01 + ((sample / 31 + lane * 3) % 17) * 0.45,
-                                        *colocatedRings, *colocatedCold);
+            {
+                const double d = 1.01 + ((sample / 31 + lane * 3) % 17) * 0.45;
+                scalar->setLineDelay(lane, d, *scalarRings, *scalarCold);
+                simd->setLineDelay(lane, d, *simdRings, *simdCold);
+            }
+        }
         if (sample == 137)
         {
-            colocated->pendingAhead[1] = 61;
-            for (int k = 0; k < colocated->pendingAhead[1]; ++k)
-                colocatedRings->pending[1][static_cast<std::size_t>((colocated->write + k) & (acukoto::delayCapacity - 1))]
-                    = static_cast<float>((k % 7) - 3) / 512.0f;
+            // The other plane receives a new excitation while its partner
+            // has already consumed its entire pending wave.
+            scalar->pendingAhead[1] = 61;
+            simd->pendingAhead[1] = 61;
+            for (int k = 0; k < 61; ++k)
+            {
+                const float val = static_cast<float>((k % 7) - 3) / 512.0f;
+                scalarRings->pending[1][static_cast<std::size_t>((scalar->write + k) & (acukoto::delayCapacity - 1))] = val;
+                simdRings->pending[1][static_cast<std::size_t>((simd->write + k) & (acukoto::delayCapacity - 1))] = val;
+            }
         }
         if (sample == 711)
-            colocated->reset(*colocatedRings, *colocatedCold);
+        {
+            scalar->reset(*scalarRings, *scalarCold);
+            simd->reset(*simdRings, *simdCold);
+        }
 
-        const double reference[2] { (*scalar)[0].read(), (*scalar)[1].read() };
-        double actual[2];
-        double colocatedOut[2];
-#if defined(__clang__) || defined(__GNUC__)
-        acukoto::Loop::readPair((*paired)[0], (*paired)[1], actual[0], actual[1]);
-#else
-        // The supported portable implementation is scalar on these compilers.
-        actual[0] = (*paired)[0].read();
-        actual[1] = (*paired)[1].read();
-#endif
-        colocated->read(*colocatedRings, colocatedOut[0], colocatedOut[1]);
-        okay = okay && samePairHistory((*scalar)[0], (*scalar)[1], *colocated, *colocatedCold);
-        double nextIn[2];
+        double reference[2] {};
+        double actual[2] {};
+        scalar->readSlow(*scalarRings, reference[0], reference[1]);
+        simd->read(*simdRings, actual[0], actual[1]);
+        okay = okay && samePairHistory(*scalar, *scalarCold, *simd, *simdCold);
+        double nextScalar[2] {};
+        double nextSimd[2] {};
         for (int lane = 0; lane < 2; ++lane)
         {
-            const auto i = static_cast<std::size_t>(lane);
-            okay = okay && std::isfinite(reference[lane]) && same(reference[lane], actual[lane])
-                && same(reference[lane], colocatedOut[lane])
-                && sameHistory((*scalar)[i], (*paired)[i]);
+            okay = okay && std::isfinite(reference[lane]) && same(reference[lane], actual[lane]);
             const double excitation = ((sample * (lane + 3)) % 23 - 11) / 1024.0;
-            (*scalar)[i].writeSample(0.5 * reference[lane] + excitation);
-            (*paired)[i].writeSample(0.5 * actual[lane] + excitation);
-            nextIn[lane] = 0.5 * colocatedOut[lane] + excitation;
+            nextScalar[lane] = 0.5 * reference[lane] + excitation;
+            nextSimd[lane] = 0.5 * actual[lane] + excitation;
         }
-        colocated->writeSamples(*colocatedRings, nextIn[0], nextIn[1]);
+        scalar->writeSamples(*scalarRings, nextScalar[0], nextScalar[1]);
+        simd->writeSamples(*simdRings, nextSimd[0], nextSimd[1]);
     }
-    for (std::size_t lane = 0; lane < 2; ++lane)
-    {
-        okay = okay && same((*scalar)[lane].line, (*paired)[lane].line)
-            && same((*scalar)[lane].pending, (*paired)[lane].pending)
-            && same((*scalar)[lane].pending, colocatedRings->pending[lane]);
-        for (std::size_t i = 0; i < acukoto::delayCapacity && okay; ++i)
-            okay = same((*scalar)[lane].line[i], colocatedRings->line[i][lane]);
-    }
+    okay = okay && same(scalarRings->line, simdRings->line) && same(scalarRings->pending, simdRings->pending);
     if (!okay)
     {
-        std::fprintf(stderr, "FAIL loop pair configuration %d after sample %d\n", configuration, sample);
+        std::fprintf(stderr, "FAIL loop pair configuration %d (shortLines=%d) after sample %d\n",
+                     configuration, shortLines ? 1 : 0, sample);
         ++failures;
     }
 }
 
 void stableShortDelays()
 {
-    auto loop = std::make_unique<acukoto::Loop>();
+    auto pair = std::make_unique<acukoto::LoopPair>();
+    auto rings = std::make_unique<acukoto::LoopRings>();
+    auto cold = std::make_unique<acukoto::LoopCold>();
     for (double delay : {acukoto::minimumLineDelay, 1.01, 1.2, 1.999999, 2.0, std::nextafter(2.0, 3.0), 2.000001, 2.9, 3.0, std::nextafter(3.0, 4.0), 3.000001,
                          4.0, 5.0, 6.0, 7.999999, 8.0, 8.000001})
     {
-        loop->setLineDelay(delay);
+        pair->setLineDelay(0, delay, *rings, *cold);
+        const bool firstOrder = (pair->firstOrderMask & 1u) != 0;
         const std::complex<double> discriminant = std::sqrt(std::complex<double>(
-            loop->thiranA1 * loop->thiranA1 - 4.0 * loop->thiranA2, 0.0));
-        const double pole = loop->firstOrder ? std::abs(loop->thiranA1)
-            : std::max(std::abs((-loop->thiranA1 + discriminant) * 0.5),
-                       std::abs((-loop->thiranA1 - discriminant) * 0.5));
+            pair->thiranA1[0] * pair->thiranA1[0] - 4.0 * pair->thiranA2[0], 0.0));
+        const double pole = firstOrder ? std::abs(pair->thiranA1[0])
+            : std::max(std::abs((-pair->thiranA1[0] + discriminant) * 0.5),
+                       std::abs((-pair->thiranA1[0] - discriminant) * 0.5));
         if (!(pole < 1.0))
         {
             std::fprintf(stderr, "FAIL delay %.9g pole %.17g\n", delay, pole);
@@ -346,13 +257,14 @@ void stableShortDelays()
     }
     const auto response = [&] (double delay, double omega)
     {
-        loop->setLineDelay(delay);
+        pair->setLineDelay(0, delay, *rings, *cold);
+        const bool firstOrder = (pair->firstOrderMask & 1u) != 0;
         const auto z = std::polar(1.0, -omega);
-        const auto section = loop->firstOrder
-            ? (loop->thiranA1 + z) / (1.0 + loop->thiranA1 * z)
-            : (loop->thiranA2 + loop->thiranA1 * z + z * z)
-                / (1.0 + loop->thiranA1 * z + loop->thiranA2 * z * z);
-        return std::pow(z, loop->whole) * section;
+        const auto section = firstOrder
+            ? (pair->thiranA1[0] + z) / (1.0 + pair->thiranA1[0] * z)
+            : (pair->thiranA2[0] + pair->thiranA1[0] * z + z * z)
+                / (1.0 + pair->thiranA1[0] * z + pair->thiranA2[0] * z * z);
+        return std::pow(z, pair->whole[0]) * section;
     };
     for (double boundary : {2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0})
         for (double omega : {0.2, 1.5, 2.8, 3.0})
