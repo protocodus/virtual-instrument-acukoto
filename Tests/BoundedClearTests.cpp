@@ -46,13 +46,19 @@ struct AcousticCaptureRoomTestAccess
     template<class Room, class Visit>
     static void visitRings(Room& room, Visit visit)
     {
-        // Each FDN/diffuser cursor wraps at its physical delay. The
-        // image-source ring also has three consecutive interpolation guards.
         for (std::size_t i = 0; i < room.lines.size(); ++i)
-            visit(room.lines[i], room.lengths[i]);
-        visit(room.early, static_cast<int>(room.early.size()));
+            visit(room.lines[i]);
+        visit(room.early);
         for (std::size_t i = 0; i < room.diffusers.size(); ++i)
-            visit(room.diffusers[i], room.diffuserLengths[i]);
+            visit(room.diffusers[i]);
+    }
+
+    template<class Room>
+    static bool isReset(const Room& room)
+    {
+        return room.wetWritten == 0 && room.earlyHead == 0 && !room.active
+            && std::all_of(room.heads.begin(), room.heads.end(), [](int h) { return h == 0; })
+            && std::all_of(room.diffuserHeads.begin(), room.diffuserHeads.end(), [](int h) { return h == 0; });
     }
 };
 }
@@ -199,8 +205,10 @@ void fillUntouched(acukoto::AcukotoEngine& engine, float value)
         for (int behind = voice.longestRoundTrip + 1; behind <= acukoto::delayCapacity; ++behind)
             rings.squares[static_cast<std::size_t>((voice.squaresIndex - behind) & mask)] = value * value;
     }
-    protocodus::dsp::reverbs::AcousticCaptureRoomTestAccess::visitRings(s.room, [value](auto& ring, int reach) {
-        std::fill(ring.begin() + reach, ring.end(), value);
+    // LongCaptureRoom::Reset() is O(1) watermarked (wetWritten = 0), leaving
+    // every slot of its rings untouched; poison all of them to verify zero stale reads.
+    protocodus::dsp::reverbs::AcousticCaptureRoomTestAccess::visitRings(s.room, [value](auto& ring) {
+        std::fill(ring.begin(), ring.end(), value);
     });
 }
 
@@ -242,10 +250,7 @@ void clearedIsZero(acukoto::AcukotoEngine& engine, const char* after)
         check(nonZero(rings.squares, voice.squaresIndex, voice.longestRoundTrip) == 0 && voice.squaresSum == 0.0,
               after, index, voice.squaresIndex, voice.longestRoundTrip);
     }
-    protocodus::dsp::reverbs::AcousticCaptureRoomTestAccess::visitRings(s.room, [&](const auto& ring, int reach) {
-        check(std::all_of(ring.begin(), ring.begin() + reach, [](float value) { return value == 0.0f; }),
-              after, reach);
-    });
+    check(protocodus::dsp::reverbs::AcousticCaptureRoomTestAccess::isReset(s.room), after);
 }
 
 struct Player
