@@ -2551,7 +2551,7 @@ int designBody(const InstrumentSpec& instrument, int stringCount, double fs, Bod
         mode.bodyShare = rest + box;
         mode.wallShare = wall;
         mode.bridgeShare = bridge;
-        // Single precision, the bank's (ModeBank).
+        // Single precision; the junction and ModalBank round sqrt(b0) * participation to float.
         const auto single = [] (double value) { return static_cast<double>(static_cast<float>(value)); };
         for (int index = 0; index < stringCount; ++index)
         {
@@ -3025,7 +3025,7 @@ struct AcukotoEngine::State
     std::array<StringRings, maxStrings> stringRings {};
 
     // The left hand's own draws, so a press leaves the plucks' unchanged.
-    dspMath::Random hand {};
+    Random hand {};
     // The right hand's motor delay on its last timed stroke, in samples.
     double strokeDelay { 0.0 };
     std::array<double, maxStrings> notePress {};  // settled oshide press, semitones
@@ -3087,7 +3087,7 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
     const double fs = sampleRate_;
     stringCount_ = std::clamp(instrument.stringCount, 1, maxStrings);
     s.random.Seed(0x5eed1ac0ffeeull);
-    s.hand = dspMath::Random(0x1ef7a11dull);
+    s.hand.Seed(0x1ef7a11dull);
 
     // ---- The body ---------------------------------------------------------
     const BodySpec& body = instrument.body;
@@ -3267,23 +3267,28 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
     }
 
     // ---- The junction ---------------------------------------------------
+    // Match ModalBank's single-precision sqrt(b0) * shape products so Y0 and
+    // strikeMobility agree with the bank's float drive/pull tables.
     BarMatrix y0m {};
+    s.strikeMobility = {};
     for (int index = 0; index < s.modeCount; ++index)
     {
         const Mode& mode = s.modes[static_cast<std::size_t>(index)];
+        const double root = mode.b0 > 0.0 ? fastSqrt(mode.b0) : 0.0;
+        std::array<double, barCoordinates> shape {};
+        for (std::size_t c = 0; c < barCoordinates; ++c)
+            shape[c] = static_cast<double>(static_cast<float>(root * mode.participation[c]));
         for (std::size_t i = 0; i < barCoordinates; ++i)
             for (std::size_t j = 0; j < barCoordinates; ++j)
-                y0m.m[i][j] += mode.b0 * mode.participation[i] * mode.participation[j];
+                y0m.m[i][j] += shape[i] * shape[j];
+        for (std::size_t key = 0; key < strikeKeys.size(); ++key)
+        {
+            const double strike = static_cast<double>(static_cast<float>(root * mode.strike[key]));
+            for (std::size_t c = 0; c < barCoordinates; ++c)
+                s.strikeMobility[key][c] += shape[c] * strike;
+        }
     }
     s.immediateMobilityTransposed = y0m.Transposed();
-    s.strikeMobility = {};
-    for (std::size_t key = 0; key < strikeKeys.size(); ++key)
-        for (int k = 0; k < s.modeCount; ++k)
-        {
-            const Mode& mode = s.modes[static_cast<std::size_t>(k)];
-            for (std::size_t c = 0; c < barCoordinates; ++c)
-                s.strikeMobility[key][c] += mode.participation[c] * mode.b0 * mode.strike[key];
-        }
     ModeBank& bank = s.bank;
     bank.ClearAll();
     bank.SetActiveDimensions(static_cast<std::size_t>(s.modeCount), barCoordinates);
@@ -3538,7 +3543,7 @@ void AcukotoEngine::reset() noexcept
     s.quietSamples = 0;
     s.controlCountdown = 0;
     s.random.Seed(0x5eed1ac0ffeeull);
-    s.hand = dspMath::Random(0x1ef7a11dull);
+    s.hand.Seed(0x1ef7a11dull);
     s.bend = s.bendTarget;
     s.handString = -1;
     s.output = s.outputTarget;
@@ -4967,8 +4972,10 @@ ACUKOTO_NOINLINE void AcukotoEngine::runControlTick() noexcept
         double press = voice.pressRatio;
         if (voice.pressTarget > 1.0 || voice.pressRatio > 1.0 + 1.0e-9)
         {
-            // A unit-variance Ornstein-Uhlenbeck process of the hand's draws.
-            const double waver = voice.pressWaver.Next(1.0, s.hand);
+            // A unit-variance Ornstein-Uhlenbeck process of the hand's 3-sigma clipped draws.
+            voice.pressWaver.value = voice.pressWaver.value * voice.pressWaver.decay
+                                   + voice.pressWaver.diffusion * s.hand.ClippedGaussian();
+            const double waver = voice.pressWaver.value;
             press = fastSqrt(1.0 + (press * press - 1.0)
                                  * std::max(0.0, 1.0 + 2.0 * pressForceSpread * waver));
         }
