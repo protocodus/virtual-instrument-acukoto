@@ -38,15 +38,15 @@ void check(bool okay, const char* message, double value)
     }
 }
 
-template <typename LoopType>
-double partialMagnitude(const LoopType& loop, double period, int count, int harmonic)
+template <typename PendingRing>
+double partialMagnitude(const PendingRing& pending, int write, double period, int count, int harmonic)
 {
     std::complex<double> sum(0.0, 0.0);
     const double omega = 2.0 * pi * harmonic / period;
     for (int k = 0; k < count; ++k)
     {
         const double sample = static_cast<double>(
-            loop.pending[(static_cast<std::size_t>(loop.write + k)) & (loop.pending.size() - 1)]);
+            pending[(static_cast<std::size_t>(write + k)) & (pending.size() - 1)]);
         const double t0 = static_cast<double>(k);
         const double t1 = std::min(period, static_cast<double>(k + 1));
         const double dt = t1 - t0;
@@ -76,21 +76,26 @@ void verifyStretch(acukoto::AcukotoEngine& stiff, acukoto::AcukotoEngine& flex,
     const auto& flexState = acukoto::AcukotoEngineTestAccess::state(flex);
     const auto& stiffVoice = stiffState.strings[static_cast<std::size_t>(stringIndex)];
     const auto& flexVoice = flexState.strings[static_cast<std::size_t>(stringIndex)];
-    const auto& stiffLoop = leftOfJi ? stiffVoice.leftNormal : stiffVoice.normal;
-    const auto& flexLoop = leftOfJi ? flexVoice.leftNormal : flexVoice.normal;
+    const auto& stiffRings = stiffState.stringRings[static_cast<std::size_t>(stringIndex)];
+    const auto& flexRings = flexState.stringRings[static_cast<std::size_t>(stringIndex)];
+    const auto& stiffLoop = leftOfJi ? stiffVoice.rest : stiffVoice.speaking;
+    const auto& flexLoop = leftOfJi ? flexVoice.rest : flexVoice.speaking;
+    const auto& stiffPending = (leftOfJi ? stiffRings.rest : stiffRings.speaking).pending[0];
+    const auto& flexPending = (leftOfJi ? flexRings.rest : flexRings.speaking).pending[0];
+    const auto& stiffCold = leftOfJi ? stiffRings.restCold : stiffRings.speakingCold;
 
-    const int count = stiffLoop.pendingAhead;
-    const double period = stiffLoop.loopDelay;
-    check(count > 0 && count == flexLoop.pendingAhead, label, count);
+    const int count = stiffLoop.pendingAhead[0];
+    const double period = stiffCold.loopDelay[0];
+    check(count > 0 && count == flexLoop.pendingAhead[0], label, count);
 
-    const double magFlex1 = partialMagnitude(flexLoop, period, count, 1);
+    const double magFlex1 = partialMagnitude(flexPending, flexLoop.write, period, count, 1);
     double worstError = 0.0;
     double maxOtherDiff = 0.0;
     int checked = 0;
     for (int n = 1; n <= maxHarmonic; ++n)
     {
-        const double magStiff = partialMagnitude(stiffLoop, period, count, n);
-        const double magFlex = partialMagnitude(flexLoop, period, count, n);
+        const double magStiff = partialMagnitude(stiffPending, stiffLoop.write, period, count, n);
+        const double magFlex = partialMagnitude(flexPending, flexLoop.write, period, count, n);
         // Skip harmonics sitting near a pluck-point node where numerical leakage
         // from circular release filtering exceeds the compliance signal.
         if (magFlex <= 0.06 * magFlex1)

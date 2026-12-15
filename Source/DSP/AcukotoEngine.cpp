@@ -867,6 +867,455 @@ struct Loop
     }
 };
 
+ACUKOTO_FORCE_INLINE void setLane(Double2& d, int lane, double value) noexcept
+{
+    d = lane == 0 ? Double2::Of(value, d[1]) : Double2::Of(d[0], value);
+}
+
+ACUKOTO_FORCE_INLINE Double2 widenFloat2(const float* p) noexcept
+{
+#if defined(PROTOCODUSDSP_VECTOR_LANES) && (defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 9))
+    const dspMath::Float2Fast pair = dspMath::Float2Fast::Load(p);
+    return { __builtin_convertvector(pair.v, Double2::Lanes) };
+#else
+    return Double2::Of(static_cast<double>(p[0]), static_cast<double>(p[1]));
+#endif
+}
+
+// Two-lane difference-form unit-DC loss section: both polarisations' state
+// and coefficients sit side by side in Double2 so every step loads/stores
+// 128-bit vectors directly with zero scalar pack/unpack.
+struct UnitDcPair
+{
+    Double2 c0 { Double2::Splat(0.0) };
+    Double2 c1 { Double2::Splat(0.0) };
+    Double2 a1 { Double2::Splat(0.0) };
+    Double2 a2 { Double2::Splat(0.0) };
+    Double2 previousInput { Double2::Splat(0.0) };
+    Double2 previousDifference { Double2::Splat(0.0) };
+    Double2 u1 { Double2::Splat(0.0) };
+    Double2 u2 { Double2::Splat(0.0) };
+
+    std::uint8_t design(const LossSectionDesign& d0, const LossSectionDesign& d1) noexcept
+    {
+        const std::uint8_t m0 = (d0.gain != 1.0 || d0.a1 != 0.0 || d0.a2 != 0.0) ? 1u : 0u;
+        const std::uint8_t m1 = (d1.gain != 1.0 || d1.a1 != 0.0 || d1.a2 != 0.0) ? 2u : 0u;
+        c0 = Double2::Of(1.0 - d0.gain, 1.0 - d1.gain);
+        c1 = Double2::Of(d0.n2 - d0.a2, d1.n2 - d1.a2);
+        a1 = Double2::Of(d0.a1, d1.a1);
+        a2 = Double2::Of(d0.a2, d1.a2);
+        return static_cast<std::uint8_t>(m0 | m1);
+    }
+
+    void reset() noexcept
+    {
+        previousInput = Double2::Splat(0.0);
+        previousDifference = Double2::Splat(0.0);
+        u1 = Double2::Splat(0.0);
+        u2 = Double2::Splat(0.0);
+    }
+
+    double processLane(int lane, double x) noexcept
+    {
+        const double diff = x - previousInput[lane];
+        const double w = c0[lane] * diff + c1[lane] * previousDifference[lane];
+        const double u = w - a1[lane] * u1[lane] - a2[lane] * u2[lane];
+        setLane(previousInput, lane, x);
+        setLane(previousDifference, lane, diff);
+        setLane(u2, lane, u1[lane]);
+        setLane(u1, lane, dspMath::FlushDenormal(u));
+        return x - u;
+    }
+
+    ACUKOTO_FORCE_INLINE Double2 process(Double2 x, std::uint8_t activeMask) noexcept
+    {
+        if (activeMask == 0)
+            return x;
+        if (activeMask == 3)
+        {
+            const Double2 diff = x - previousInput;
+            const Double2 w = dspMath::MulAdd(c1 * previousDifference, c0, diff);
+            const Double2 u = dspMath::MulSub(dspMath::MulSub(w, a1, u1), a2, u2);
+            const Double2 next = dspMath::FlushDenormal(u);
+            previousInput = x;
+            previousDifference = diff;
+            u2 = u1;
+            u1 = next;
+            return x - u;
+        }
+        return Double2::Of(
+            (activeMask & 1u) != 0 ? processLane(0, x[0]) : x[0],
+            (activeMask & 2u) != 0 ? processLane(1, x[1]) : x[1]);
+    }
+};
+static_assert(sizeof(UnitDcPair) == 128 && alignof(UnitDcPair) == 8, "paired unit-DC loss section");
+
+// Large per-pair ring buffers kept outside the hot filter state so all 13
+// voices' paired filters fit contiguously in L1 data cache. The delay line
+// interleaves the two polarisations at each sample slot so a shared tap reads
+// and writes both planes in one 8-byte cache-line access.
+struct LoopRings
+{
+    std::array<std::array<float, 2>, delayCapacity> line {};
+    std::array<std::array<float, delayCapacity>, 2> pending {};
+};
+static_assert(sizeof(std::array<float, 2>) == 8 && alignof(LoopRings) <= 8, "packed interleaved delay line");
+
+// Cold per-pair setup/control metadata (only touched on delay updates, plucks,
+// or pitch changes).
+struct LoopCold
+{
+    std::array<double, 2> fraction { 0.0, 0.0 };
+    double dispersionCents { 0.0 };
+    LossSectionDesign constantDesign {};
+    LossSectionDesign bendingDesign {};
+    std::array<double, 2> restLineDelay { 68.0, 68.0 };
+    std::array<double, 2> loopDelay { 70.0, 70.0 };
+    std::array<std::array<double, bendPoints>, 2> lagCycles {};
+
+    double lineDelayAt(int lane, double ratio, std::size_t k, double t, double muteDelay) const noexcept
+    {
+        const auto uLane = static_cast<std::size_t>(lane);
+        const auto& lagRow = lagCycles[uLane];
+        const double lag = lagRow[k] + t * (lagRow[k + 1] - lagRow[k]);
+        return (1.0 - lag) * loopDelay[uLane] / ratio - muteDelay;
+    }
+};
+
+// Co-located paired polarisations of one stretch of a string: all hot
+// per-sample filter state sits side by side in Double2 (~808 bytes total),
+// removing scalar pack/unpack across the 132 KB stride of two Loop structs.
+struct LoopPair
+{
+    int write { 0 };
+    std::array<int, 2> whole { 64, 64 };
+    std::array<int, 2> pendingAhead { 0, 0 };
+    int dispersionStages { 0 };
+    int dispersionPairs { 0 };
+    std::array<int, 2> longest { delayCapacity - 6, delayCapacity - 6 };
+    std::uint8_t firstOrderMask { 0 };
+    std::uint8_t constantLossMask { 0 };
+    std::uint8_t bendingLossMask { 0 };
+    std::uint8_t padFlags { 0 };
+
+    Double2 thiranA1 { Double2::Splat(0.0) };
+    Double2 thiranA2 { Double2::Splat(0.0) };
+    Double2 tx1 { Double2::Splat(0.0) };
+    Double2 tx2 { Double2::Splat(0.0) };
+    Double2 ty1 { Double2::Splat(0.0) };
+    Double2 ty2 { Double2::Splat(0.0) };
+
+    Double2 dispersion { Double2::Splat(0.0) };
+    std::array<Double2, maxDispersionStages> dispersionState {};
+
+    std::array<std::array<double, 2>, acukoto::dispersionPairs> pair {};
+    std::array<std::array<Double2, 2>, acukoto::dispersionPairs> pairState {};
+
+    UnitDcPair constantLoss {};
+    UnitDcPair bendingLoss {};
+
+    Double2 muteState { Double2::Splat(0.0) };
+    Double2 last { Double2::Splat(0.0) };
+    double muteCoefficient { 0.0 };
+    double gain { 1.0 };
+    double damping { 1.0 };
+    double dampingTarget { 1.0 };
+    double dampingStep { 0.0 };
+    double muteDelay { 0.0 };
+
+    int reach(int lane) const noexcept { return longest[static_cast<std::size_t>(lane)] + 3; }
+
+    static void clearLineSpan(std::array<std::array<float, 2>, delayCapacity>& line, int start, int count) noexcept
+    {
+        start &= delayCapacity - 1;
+        count = std::clamp(count, 0, delayCapacity);
+        const int first = std::min(count, delayCapacity - start);
+        constexpr std::array<float, 2> zero { 0.0f, 0.0f };
+        std::fill_n(line.data() + start, first, zero);
+        std::fill_n(line.data(), count - first, zero);
+    }
+
+    static void clearLineLaneSpan(std::array<std::array<float, 2>, delayCapacity>& line,
+                                  int lane, int start, int count) noexcept
+    {
+        const auto uLane = static_cast<std::size_t>(lane);
+        start &= delayCapacity - 1;
+        count = std::clamp(count, 0, delayCapacity);
+        for (int i = 0; i < count; ++i)
+            line[static_cast<std::size_t>((start + i) & (delayCapacity - 1))][uLane] = 0.0f;
+    }
+
+    void silence(LoopRings& rings, bool rewind = false) noexcept
+    {
+        History::ClearSpan(rings.pending[0].data(), write, pendingAhead[0]);
+        History::ClearSpan(rings.pending[1].data(), write, pendingAhead[1]);
+        pendingAhead[0] = pendingAhead[1] = 0;
+        if (rewind)
+            write = 0;
+        const int reach0 = std::clamp(reach(0), 0, delayCapacity);
+        const int reach1 = std::clamp(reach(1), 0, delayCapacity);
+        if (reach0 == reach1)
+        {
+            clearLineSpan(rings.line, write - reach0, reach0);
+        }
+        else
+        {
+            clearLineLaneSpan(rings.line, 0, write - reach0, reach0);
+            clearLineLaneSpan(rings.line, 1, write - reach1, reach1);
+        }
+        tx1 = tx2 = ty1 = ty2 = last = Double2::Splat(0.0);
+        for (auto& st : dispersionState)
+            st = Double2::Splat(0.0);
+        for (auto& p : pairState)
+            p = { Double2::Splat(0.0), Double2::Splat(0.0) };
+        constantLoss.reset();
+        bendingLoss.reset();
+        muteState = Double2::Splat(0.0);
+    }
+
+    void reset(LoopRings& rings, LoopCold& cold) noexcept
+    {
+        silence(rings, true);
+        muteCoefficient = muteDelay = 0.0;
+        damping = dampingTarget = 1.0;
+        dampingStep = 0.0;
+        setLineDelay(0, cold.restLineDelay[0], rings, cold);
+        setLineDelay(1, cold.restLineDelay[1], rings, cold);
+    }
+
+    void setLineDelay(int lane, double samples, const LoopRings& rings, LoopCold& cold) noexcept
+    {
+        const auto uLane = static_cast<std::size_t>(lane);
+        samples = std::clamp(samples, minimumLineDelay, static_cast<double>(longest[uLane]));
+        const bool useFirstOrder = samples <= firstOrderDelayCutoff;
+        const bool wasFirstOrder = (firstOrderMask & static_cast<std::uint8_t>(1u << lane)) != 0;
+        const double current = samples - whole[uLane];
+        if (samples >= 8.0 && !wasFirstOrder && current >= 1.1 && current < 2.3)
+        {
+            if (current == cold.fraction[uLane])
+                return;
+            cold.fraction[uLane] = current;
+        }
+        else
+        {
+            const int nextWhole = std::clamp(wholeFor(samples), 1, delayCapacity - 8);
+            if (nextWhole == whole[uLane] && current == cold.fraction[uLane] && useFirstOrder == wasFirstOrder)
+                return;
+            if (nextWhole != whole[uLane])
+            {
+                whole[uLane] = nextWhole;
+                setLane(tx1, lane, rings.line[static_cast<std::size_t>((write - 1 - nextWhole) & (delayCapacity - 1))][uLane]);
+                setLane(tx2, lane, rings.line[static_cast<std::size_t>((write - 2 - nextWhole) & (delayCapacity - 1))][uLane]);
+            }
+            cold.fraction[uLane] = samples - whole[uLane];
+        }
+        if (useFirstOrder)
+            firstOrderMask |= static_cast<std::uint8_t>(1u << lane);
+        else
+            firstOrderMask &= static_cast<std::uint8_t>(~(1u << lane));
+        double a1 = 0.0, a2 = 0.0;
+        if (useFirstOrder)
+            a1 = protocodus::dsp::filters::Thiran1Coefficient(cold.fraction[uLane]);
+        else
+            protocodus::dsp::filters::Thiran2Coefficients(cold.fraction[uLane], a1, a2);
+        setLane(thiranA1, lane, a1);
+        setLane(thiranA2, lane, a2);
+    }
+
+    double readLane(int lane, LoopRings& rings) noexcept
+    {
+        const auto uLane = static_cast<std::size_t>(lane);
+        const double x = rings.line[static_cast<std::size_t>((write - whole[uLane]) & (delayCapacity - 1))][uLane];
+        const bool isFirst = (firstOrderMask & static_cast<std::uint8_t>(1u << lane)) != 0;
+        double y = isFirst
+            ? tx1[lane] + thiranA1[lane] * (x - ty1[lane])
+            : (tx2[lane] + thiranA1[lane] * (tx1[lane] - ty1[lane])) + thiranA2[lane] * (x - ty2[lane]);
+        setLane(tx2, lane, tx1[lane]);
+        setLane(tx1, lane, x);
+        setLane(ty2, lane, ty1[lane]);
+        setLane(ty1, lane, dspMath::FlushDenormal(y));
+        const double disp = dispersion[0];
+        for (int stage = 0; stage < dispersionStages; ++stage)
+        {
+            const auto s = static_cast<std::size_t>(stage);
+            const double out = disp * y + dispersionState[s][lane];
+            setLane(dispersionState[s], lane, y - disp * out);
+            y = out;
+        }
+        for (int k = 0; k < dispersionPairs; ++k)
+        {
+            const auto idx = static_cast<std::size_t>(k);
+            const double c1 = pair[idx][0], c2 = pair[idx][1];
+            const double st0 = pairState[idx][0][lane];
+            const double st1 = pairState[idx][1][lane];
+            const double out = c2 * y + st0;
+            setLane(pairState[idx][0], lane, c1 * (y - out) + st1);
+            setLane(pairState[idx][1], lane, y - c2 * out);
+            y = out;
+        }
+        if ((constantLossMask & static_cast<std::uint8_t>(1u << lane)) != 0)
+            y = constantLoss.processLane(lane, y);
+        if ((bendingLossMask & static_cast<std::uint8_t>(1u << lane)) != 0)
+            y = bendingLoss.processLane(lane, y);
+        if (muteCoefficient != 0.0)
+        {
+            y = y + muteCoefficient * (muteState[lane] - y);
+            setLane(muteState, lane, y);
+        }
+        const float arriving = History::Consume(rings.pending[uLane].data(), write, pendingAhead[uLane]);
+        y = y * gain * damping + arriving;
+        setLane(last, lane, y);
+        return y;
+    }
+
+    ACUKOTO_NOINLINE void readSlow(LoopRings& rings, double& outA, double& outB) noexcept
+    {
+        if (dampingStep != 0.0)
+        {
+            damping += dampingStep;
+            if ((dampingStep < 0.0 && damping <= dampingTarget)
+                || (dampingStep > 0.0 && damping >= dampingTarget))
+            {
+                damping = dampingTarget;
+                dampingStep = 0.0;
+            }
+        }
+        outA = readLane(0, rings);
+        outB = readLane(1, rings);
+    }
+
+    ACUKOTO_FORCE_INLINE void read(LoopRings& rings, double& outA, double& outB) noexcept
+    {
+        if (firstOrderMask != 0)
+        {
+            readSlow(rings, outA, outB);
+            return;
+        }
+        const int w = write;
+        Double2 x;
+        if (whole[0] == whole[1])
+        {
+            const auto tap = static_cast<std::size_t>((w - whole[0]) & (delayCapacity - 1));
+            x = widenFloat2(rings.line[tap].data());
+        }
+        else
+        {
+            x = Double2::Of(
+                static_cast<double>(rings.line[static_cast<std::size_t>((w - whole[0]) & (delayCapacity - 1))][0]),
+                static_cast<double>(rings.line[static_cast<std::size_t>((w - whole[1]) & (delayCapacity - 1))][1]));
+        }
+        // Difference form: y = tx2 + a1*(tx1 - ty1) + a2*(x - ty2), avoiding
+        // cancellation impulses when fractional coefficients or taps shift.
+        Double2 y = dspMath::MulAdd(
+            dspMath::MulAdd(tx2, thiranA1, tx1 - ty1),
+            thiranA2, x - ty2);
+        const Double2 flushedY = dspMath::FlushDenormal(y);
+        tx2 = tx1;
+        tx1 = x;
+        ty2 = ty1;
+        ty1 = flushedY;
+
+        const int stages = dispersionStages;
+        const Double2 disp = dispersion;
+        for (int stage = 0; stage < stages; ++stage)
+        {
+            const auto s = static_cast<std::size_t>(stage);
+            const Double2 st = dispersionState[s];
+            const Double2 out = dspMath::MulAdd(st, disp, y);
+            dispersionState[s] = dspMath::MulSub(y, disp, out);
+            y = out;
+        }
+        const int pairs = dispersionPairs;
+        for (int k = 0; k < pairs; ++k)
+        {
+            const auto idx = static_cast<std::size_t>(k);
+            const Double2 c1 = Double2::Splat(pair[idx][0]);
+            const Double2 c2 = Double2::Splat(pair[idx][1]);
+            const Double2 st0 = pairState[idx][0];
+            const Double2 st1 = pairState[idx][1];
+            const Double2 out = dspMath::MulAdd(st0, c2, y);
+            pairState[idx][0] = dspMath::MulAdd(st1, c1, y - out);
+            pairState[idx][1] = dspMath::MulSub(y, c2, out);
+            y = out;
+        }
+        y = constantLoss.process(y, constantLossMask);
+        y = bendingLoss.process(y, bendingLossMask);
+        if (muteCoefficient != 0.0)
+        {
+            const Double2 mc = Double2::Splat(muteCoefficient);
+            y = dspMath::MulAdd(y, mc, muteState - y);
+            muteState = y;
+        }
+        if (dampingStep != 0.0)
+        {
+            double nextDamping = damping + dampingStep;
+            double nextStep = dampingStep;
+            if ((nextStep < 0.0 && nextDamping <= dampingTarget)
+                || (nextStep > 0.0 && nextDamping >= dampingTarget))
+            {
+                nextDamping = dampingTarget;
+                nextStep = 0.0;
+            }
+            damping = nextDamping;
+            dampingStep = nextStep;
+        }
+        Double2 arriving = Double2::Splat(0.0);
+        if (pendingAhead[0] > 0 || pendingAhead[1] > 0)
+        {
+            arriving = Double2::Of(
+                History::Consume(rings.pending[0].data(), w, pendingAhead[0]),
+                History::Consume(rings.pending[1].data(), w, pendingAhead[1]));
+        }
+        const Double2 g = Double2::Splat(gain);
+        const Double2 d = Double2::Splat(damping);
+        y = dspMath::MulAdd(arriving, y * g, d);
+        last = y;
+        outA = y[0];
+        outB = y[1];
+    }
+
+    void writeSamples(LoopRings& rings, double val0, double val1) noexcept
+    {
+        const auto slot = static_cast<std::size_t>(write);
+        rings.line[slot][0] = static_cast<float>(val0);
+        rings.line[slot][1] = static_cast<float>(val1);
+        write = (write + 1) & (delayCapacity - 1);
+    }
+
+    void setDamping(double target, const LoopCold& cold) noexcept
+    {
+        dampingTarget = target;
+        const double steps = std::max(1.0, cold.loopDelay[0]);
+        dampingStep = (target - damping) / steps;
+        if (dampingStep == 0.0)
+            damping = target;
+    }
+
+    void apply(const LoopDesign& d0, const LoopDesign& d1, const LoopRings& rings, LoopCold& cold) noexcept
+    {
+        for (int stage = dispersionStages; stage < d0.dispersionStages; ++stage)
+            dispersionState[static_cast<std::size_t>(stage)] = Double2::Splat(0.0);
+        for (int k = dispersionPairs; k < d0.dispersionPairs; ++k)
+            pairState[static_cast<std::size_t>(k)] = { Double2::Splat(0.0), Double2::Splat(0.0) };
+        gain = d0.gain;
+        dispersionStages = d0.dispersionStages;
+        dispersion = Double2::Splat(d0.dispersion);
+        dispersionPairs = d0.dispersionPairs;
+        pair = d0.pair;
+        cold.dispersionCents = d0.dispersionCents;
+        cold.constantDesign = d0.constantDesign;
+        cold.bendingDesign = d0.bendingDesign;
+        constantLossMask = constantLoss.design(d0.constantDesign, d1.constantDesign);
+        bendingLossMask = bendingLoss.design(d0.bendingDesign, d1.bendingDesign);
+        cold.restLineDelay = { d0.restLineDelay, d1.restLineDelay };
+        cold.loopDelay = { d0.loopDelay, d1.loopDelay };
+        cold.lagCycles = { d0.lagCycles, d1.lagCycles };
+        setLineDelay(0, d0.restLineDelay, rings, cold);
+        setLineDelay(1, d1.restLineDelay, rings, cold);
+    }
+};
+static_assert(alignof(LoopPair) == 8, "Rack heap alignment requires alignof <= 8");
+
 // The ji's generalized coordinates: every string's ji heaves with the top
 // beneath it (coordinate `ji`, the string's motion normal to the top) and
 // tips across the top about its foot (maxStrings + ji, the motion parallel
@@ -3569,18 +4018,13 @@ struct AcukotoEngine::State
         int midiNote { -1 };      // its own open note
         int ownerNote { -1 };     // the note that last plucked it
         int keys { 0 };           // ownerNote's presses still down
-        Loop normal {};
-        Loop parallel {};
+        LoopPair speaking {};
         // The rest of the string, from the ji on to the unkaku: it rings
         // with the ji's motion or is plucked by leftStroke, and the left
         // hand pressing there for oshide stops it.
-        Loop leftNormal {};
-        Loop leftParallel {};
-        std::array<float, delayCapacity> squares {};
-        PitchDesign pitch {};
-        std::array<LoopDesign, 2> left {};
+        LoopPair rest {};
 
-        void clearSquares() noexcept
+        void clearSquares(std::array<float, delayCapacity>& squares) noexcept
         {
             History::ClearSpan(squares.data(), squaresIndex - longestRoundTrip, longestRoundTrip);
             squaresSum = 0.0;
@@ -3588,34 +4032,10 @@ struct AcukotoEngine::State
 
         // What a contact leaves of the running energy: of the ring, the same
         // slots a clear zeroes, and the caller sums them again.
-        void scaleSquares(float kept) noexcept
+        void scaleSquares(std::array<float, delayCapacity>& squares, float kept) noexcept
         {
             for (int k = 1; k <= longestRoundTrip; ++k)
                 squares[static_cast<std::size_t>((squaresIndex - k) & (delayCapacity - 1))] *= kept;
-        }
-
-        void setLoopsRatio(double ratio, bool force = false) noexcept
-        {
-            if (ratio == loopRatio && !force)
-                return;
-            if (ratio == 1.0)
-            {
-                normal.setLineDelay(normal.restLineDelay - normal.muteDelay);
-                parallel.setLineDelay(parallel.restLineDelay - parallel.muteDelay);
-                leftNormal.setLineDelay(leftNormal.restLineDelay - leftNormal.muteDelay);
-                leftParallel.setLineDelay(leftParallel.restLineDelay - leftParallel.muteDelay);
-            }
-            else
-            {
-                const auto k = static_cast<std::size_t>(
-                    std::upper_bound(bendRatios.begin() + 1, bendRatios.end() - 1, ratio) - bendRatios.begin() - 1);
-                const double t = (ratio - bendRatios[k]) / (bendRatios[k + 1] - bendRatios[k]);
-                normal.setLineDelay(normal.lineDelayAt(ratio, k, t));
-                parallel.setLineDelay(parallel.lineDelayAt(ratio, k, t));
-                leftNormal.setLineDelay(leftNormal.lineDelayAt(ratio, k, t));
-                leftParallel.setLineDelay(leftParallel.lineDelayAt(ratio, k, t));
-            }
-            loopRatio = ratio;
         }
 
         // How the ji's coordinates move the string's end normal to the top.
@@ -3627,6 +4047,43 @@ struct AcukotoEngine::State
         }
         std::size_t tipCoordinate() const noexcept { return maxStrings + static_cast<std::size_t>(ji); }
     };
+
+    // Large ring buffers and cold design tables kept out of StringVoice so all
+    // 13 voices' paired hot filter states (~23 KB total) stay contiguous in L1D.
+    struct StringRings
+    {
+        LoopRings speaking {};
+        LoopRings rest {};
+        std::array<float, delayCapacity> squares {};
+        LoopCold speakingCold {};
+        LoopCold restCold {};
+        PitchDesign pitch {};
+        std::array<LoopDesign, 2> left {};
+    };
+
+    static void setLoopsRatio(StringVoice& voice, StringRings& rings, double ratio, bool force = false) noexcept
+    {
+        if (ratio == voice.loopRatio && !force)
+            return;
+        if (ratio == 1.0)
+        {
+            voice.speaking.setLineDelay(0, rings.speakingCold.restLineDelay[0] - voice.speaking.muteDelay, rings.speaking, rings.speakingCold);
+            voice.speaking.setLineDelay(1, rings.speakingCold.restLineDelay[1] - voice.speaking.muteDelay, rings.speaking, rings.speakingCold);
+            voice.rest.setLineDelay(0, rings.restCold.restLineDelay[0] - voice.rest.muteDelay, rings.rest, rings.restCold);
+            voice.rest.setLineDelay(1, rings.restCold.restLineDelay[1] - voice.rest.muteDelay, rings.rest, rings.restCold);
+        }
+        else
+        {
+            const auto k = static_cast<std::size_t>(
+                std::upper_bound(bendRatios.begin() + 1, bendRatios.end() - 1, ratio) - bendRatios.begin() - 1);
+            const double t = (ratio - bendRatios[k]) / (bendRatios[k + 1] - bendRatios[k]);
+            voice.speaking.setLineDelay(0, rings.speakingCold.lineDelayAt(0, ratio, k, t, voice.speaking.muteDelay), rings.speaking, rings.speakingCold);
+            voice.speaking.setLineDelay(1, rings.speakingCold.lineDelayAt(1, ratio, k, t, voice.speaking.muteDelay), rings.speaking, rings.speakingCold);
+            voice.rest.setLineDelay(0, rings.restCold.lineDelayAt(0, ratio, k, t, voice.rest.muteDelay), rings.rest, rings.restCold);
+            voice.rest.setLineDelay(1, rings.restCold.lineDelayAt(1, ratio, k, t, voice.rest.muteDelay), rings.rest, rings.restCold);
+        }
+        voice.loopRatio = ratio;
+    }
 
     // A hand striking the body: a mass pressing into the surface through a
     // Hertzian spring with Hunt and Crossley's damping, the force going into
@@ -3776,6 +4233,7 @@ struct AcukotoEngine::State
     ModeBank bank {};
     protocodus::dsp::reverbs::LongCaptureRoom room {};
     std::array<StringVoice, maxStrings> strings {};
+    std::array<StringRings, maxStrings> stringRings {};
 
     // The left hand's own draws, so a press leaves the plucks' unchanged.
     Random hand {};
@@ -3898,7 +4356,9 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
     for (int index = 0; index < stringCount_; ++index)
     {
         State::StringVoice& voice = s.strings[static_cast<std::size_t>(index)];
+        State::StringRings& rings = s.stringRings[static_cast<std::size_t>(index)];
         voice = {};
+        rings = {};
         const StringSpec& spec = instrument.strings[static_cast<std::size_t>(index)];
         voice.midiNote = spec.midiNote;
         // The player's tuning (StringSpec::cents), Ando's six-player mean.
@@ -4005,9 +4465,9 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
             pitch.intrinsicT60 = 3.0 * dspMath::Log(10.0) / intrinsicDecay;
             pitch.roundTrip = std::clamp(static_cast<int>(dspMath::Lround(fs / frequency)), 1, delayCapacity - 1);
         };
-        designPitch(voice.pitch, spec.length, true);
+        designPitch(rings.pitch, spec.length, true);
         voice.leftLength = std::max(0.05, body.stringSpan - spec.length);
-        voice.leftInharmonicity = designPlanes(voice.leftLength, voice.left, true).inharmonicity;
+        voice.leftInharmonicity = designPlanes(voice.leftLength, rings.left, true).inharmonicity;
         // Its moved ji's keys take the first-order dispersion fit alone: the
         // sections' refinement over a bass key's hundred partials would take
         // most of the setup's time. Each sits at its key's equal-tempered
@@ -4089,6 +4549,7 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
     for (int index = 0; index < stringCount_; ++index)
     {
         State::StringVoice& voice = s.strings[static_cast<std::size_t>(index)];
+        State::StringRings& rings = s.stringRings[static_cast<std::size_t>(index)];
         // `bends`: the reflection phase is found again at every bend ratio;
         // otherwise its phase at rest stands for the bend's (a moved ji's
         // keys, which would take several times the whole setup's time; a
@@ -4179,9 +4640,9 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
             planes[1].restLineDelay = loop.restLineDelay;
             planes[1].lagCycles = loop.lagCycles;
         };
-        tune(voice.pitch.planes, true);
-        tune(voice.left, true);
-        // What a clear of this string has to zero (Loop::reach,
+        tune(rings.pitch.planes, true);
+        tune(rings.left, true);
+        // What a clear of this string has to zero (LoopPair::reach,
         // StringVoice::clearSquares): its longest lines and round trip, over
         // every pitch its ji can give it, at the lowest ratio the controls
         // reach. The tension glide only raises the ratio, and so does a
@@ -4194,24 +4655,24 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
             return std::clamp(static_cast<int>(dspMath::Ceil(fs / (pitch.planes[0].frequency * lowestRatio))) + 1,
                               pitch.roundTrip, delayCapacity - 1);
         };
-        voice.normal.longest = voice.pitch.planes[0].longestLine(lowestRatio);
-        voice.parallel.longest = voice.pitch.planes[1].longestLine(lowestRatio);
-        voice.leftNormal.longest = voice.left[0].longestLine(lowestRatio);
-        voice.leftParallel.longest = voice.left[1].longestLine(lowestRatio);
-        voice.longestRoundTrip = longestRoundTrip(voice.pitch);
+        voice.speaking.longest[0] = rings.pitch.planes[0].longestLine(lowestRatio);
+        voice.speaking.longest[1] = rings.pitch.planes[1].longestLine(lowestRatio);
+        voice.rest.longest[0] = rings.left[0].longestLine(lowestRatio);
+        voice.rest.longest[1] = rings.left[1].longestLine(lowestRatio);
+        voice.longestRoundTrip = longestRoundTrip(rings.pitch);
         for (int key = lowestKey; key <= highestKey; ++key)
             if (s.extensionString[static_cast<std::size_t>(key)] == index)
             {
                 State::PitchDesign& extension = s.extension[static_cast<std::size_t>(key)];
                 tune(extension.planes, false);
-                voice.normal.longest = std::max(voice.normal.longest, extension.planes[0].longestLine(lowestRatio));
-                voice.parallel.longest = std::max(voice.parallel.longest, extension.planes[1].longestLine(lowestRatio));
+                voice.speaking.longest[0] = std::max(voice.speaking.longest[0], extension.planes[0].longestLine(lowestRatio));
+                voice.speaking.longest[1] = std::max(voice.speaking.longest[1], extension.planes[1].longestLine(lowestRatio));
                 voice.longestRoundTrip = std::max(voice.longestRoundTrip, longestRoundTrip(extension));
             }
-        voice.normal.whole = wholeFor(voice.pitch.planes[0].restLineDelay);
-        voice.parallel.whole = wholeFor(voice.pitch.planes[1].restLineDelay);
-        voice.leftNormal.whole = wholeFor(voice.left[0].restLineDelay);
-        voice.leftParallel.whole = wholeFor(voice.left[1].restLineDelay);
+        voice.speaking.whole[0] = wholeFor(rings.pitch.planes[0].restLineDelay);
+        voice.speaking.whole[1] = wholeFor(rings.pitch.planes[1].restLineDelay);
+        voice.rest.whole[0] = wholeFor(rings.left[0].restLineDelay);
+        voice.rest.whole[1] = wholeFor(rings.left[1].restLineDelay);
         applyPitch(index);
     }
 
@@ -4231,6 +4692,7 @@ void AcukotoEngine::reset() noexcept
     for (int index = 0; index < stringCount_; ++index)
     {
         auto& voice = s.strings[static_cast<std::size_t>(index)];
+        auto& rings = s.stringRings[static_cast<std::size_t>(index)];
         // Every ji back in its place, as a fresh instance has them, and
         // always: a ringing string's round trip follows its tension glide.
         applyPitch(index);
@@ -4241,12 +4703,10 @@ void AcukotoEngine::reset() noexcept
         voice.loopRatio = 1.0;
         s.notePress[static_cast<std::size_t>(index)] = 0.0;
         voice.raised = false;
-        voice.normal.reset();
-        voice.parallel.reset();
-        voice.leftNormal.reset();
-        voice.leftParallel.reset();
+        voice.speaking.reset(rings.speaking, rings.speakingCold);
+        voice.rest.reset(rings.rest, rings.restCold);
         voice.squaresIndex = 0;
-        voice.clearSquares();
+        voice.clearSquares(rings.squares);
         voice.energy = 0.0;
         voice.keyDown = voice.sustained = voice.plucked = voice.pluckedLeft = false;
         voice.leftQuietSamples = 0;
@@ -4334,8 +4794,9 @@ inline float ringSquare(double square) noexcept
 void AcukotoEngine::applyPitch(int string, int extensionKey) noexcept
 {
     State::StringVoice& voice = state_->strings[static_cast<std::size_t>(string)];
+    State::StringRings& rings = state_->stringRings[static_cast<std::size_t>(string)];
     const State::PitchDesign& pitch = extensionKey >= 0 ? state_->extension[static_cast<std::size_t>(extensionKey)]
-                                                        : voice.pitch;
+                                                        : rings.pitch;
     state_->notePress[static_cast<std::size_t>(string)] = 0.0;
     voice.raised = false;
     voice.loopRatio = 1.0;
@@ -4347,12 +4808,10 @@ void AcukotoEngine::applyPitch(int string, int extensionKey) noexcept
     voice.glidePerEnergy = pitch.glidePerEnergy;
     // The new round trip's window over the squares already held.
     voice.roundTrip = pitch.roundTrip;
-    voice.squaresSum = History::EnergySum(voice.squares.data(), voice.squaresIndex, voice.roundTrip);
+    voice.squaresSum = History::EnergySum(rings.squares.data(), voice.squaresIndex, voice.roundTrip);
     voice.energy = voice.squaresSum / voice.roundTrip;
-    voice.normal.apply(pitch.planes[0]);
-    voice.parallel.apply(pitch.planes[1]);
-    voice.leftNormal.apply(voice.left[0]);
-    voice.leftParallel.apply(voice.left[1]);
+    voice.speaking.apply(pitch.planes[0], pitch.planes[1], rings.speaking, rings.speakingCold);
+    voice.rest.apply(rings.left[0], rings.left[1], rings.rest, rings.restCold);
     voice.dampingDirty = true;
 }
 
@@ -4363,6 +4822,7 @@ ACUKOTO_NOINLINE void AcukotoEngine::updateDamping(int string) noexcept
 {
     const State& s = *state_;
     State::StringVoice& voice = state_->strings[static_cast<std::size_t>(string)];
+    const State::StringRings& rings = state_->stringRings[static_cast<std::size_t>(string)];
     voice.dampingDirty = false;
     double rate = s.muteRate;
     double left = s.muteRate;
@@ -4384,8 +4844,7 @@ ACUKOTO_NOINLINE void AcukotoEngine::updateDamping(int string) noexcept
     if (voice.thumbRest > 0)
         rate += handRate(0.0);
     const double damping = rate > 0.0 ? dspMath::Exp(-rate / voice.frequency) : 1.0;
-    voice.normal.setDamping(damping);
-    voice.parallel.setDamping(damping);
+    voice.speaking.setDamping(damping, rings.speakingCold);
     // A left-of-ji stroke releases onto that stretch. It must not instead
     // damp the speaking length and leave its directly excited stretch free
     // (which made Release and Staccato ineffective).
@@ -4399,8 +4858,8 @@ ACUKOTO_NOINLINE void AcukotoEngine::updateDamping(int string) noexcept
         left += handRate(0.0);
     else if (!voice.plucked && !voice.pluckedLeft && !voice.keyDown && !voice.sustained)
         left += s.sympathyRate;
-    for (Loop* loop : { &voice.leftNormal, &voice.leftParallel })
-        loop->setDamping(left > 0.0 ? dspMath::Exp(-left * loop->loopDelay / sampleRate_) : 1.0);
+    voice.rest.setDamping(left > 0.0 ? dspMath::Exp(-left * rings.restCold.loopDelay[0] / sampleRate_) : 1.0,
+                          rings.restCold);
 }
 
 void AcukotoEngine::setControls(const PlayingControls& controls) noexcept
@@ -4725,6 +5184,7 @@ ACUKOTO_NOINLINE void AcukotoEngine::runScrapes() noexcept
         if (!scrape.active)
             continue;
         State::StringVoice& voice = s.strings[static_cast<std::size_t>(scrape.string)];
+        State::StringRings& rings = s.stringRings[static_cast<std::size_t>(scrape.string)];
         const double t = static_cast<double>(scrape.samples) / scrape.length;
         const double doubled = 2.0 * t;
         const double travel = scrape.twoWay ? 1.0 - fastAbs(1.0 - doubled) : t;
@@ -4741,20 +5201,20 @@ ACUKOTO_NOINLINE void AcukotoEngine::runScrapes() noexcept
         const double baseWave = force / (2.0 * voice.impedance);
         for (int plane = 0; plane < 2; ++plane)
         {
-            Loop& loop = plane == 0 ? voice.normal : voice.parallel;
+            const auto uPlane = static_cast<std::size_t>(plane);
             const double wave = baseWave * planeGain[plane];
-            const double period = loop.loopDelay / voice.loopRatio;
+            const double period = rings.speakingCold.loopDelay[uPlane] / voice.loopRatio;
             for (const double sign : { 1.0, -1.0 })
             {
                 const double delay = std::clamp(0.5 * period * (length + (sign > 0.0 ? -x : x)) / length,
                                                 0.0, static_cast<double>(delayCapacity - 2));
                 const int whole = static_cast<int>(delay);
                 const double fraction = delay - whole;
-                loop.pending[static_cast<std::size_t>((loop.write + whole) & (delayCapacity - 1))]
+                rings.speaking.pending[uPlane][static_cast<std::size_t>((voice.speaking.write + whole) & (delayCapacity - 1))]
                     += static_cast<float>(sign * wave * (1.0 - fraction));
-                loop.pending[static_cast<std::size_t>((loop.write + whole + 1) & (delayCapacity - 1))]
+                rings.speaking.pending[uPlane][static_cast<std::size_t>((voice.speaking.write + whole + 1) & (delayCapacity - 1))]
                     += static_cast<float>(sign * wave * fraction);
-                loop.pendingAhead = std::max(loop.pendingAhead, whole + 2);
+                voice.speaking.pendingAhead[uPlane] = std::max(voice.speaking.pendingAhead[uPlane], whole + 2);
             }
         }
         s.quietSamples = 0;
@@ -5097,6 +5557,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
     }
     s.quietSamples = 0;
     State::StringVoice& voice = s.strings[static_cast<std::size_t>(index)];
+    State::StringRings& rings = s.stringRings[static_cast<std::size_t>(index)];
     // The left hand follows the right to the string it plucks and presses it
     // by handPress before the pluck; the string it leaves lets go at once.
     if (s.handString != index)
@@ -5128,13 +5589,12 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
     const bool speaking = (style & leftStroke) == 0;
     if (sounding && !tsume && speaking)
     {
-        const double normalForce = 2.0 * voice.impedance * voice.normal.last;
+        const double normalForce = 2.0 * voice.impedance * voice.speaking.last[0];
         for (std::size_t c = 0; c < barCoordinates; ++c)
             preload[c] -= normalForce * port[c];
-        preload[voice.tipCoordinate()] -= 2.0 * voice.impedance * voice.parallel.last;
-        voice.normal.silence();
-        voice.parallel.silence();
-        voice.clearSquares();
+        preload[voice.tipCoordinate()] -= 2.0 * voice.impedance * voice.speaking.last[1];
+        voice.speaking.silence(rings.speaking);
+        voice.clearSquares(rings.squares);
     }
 
     // The tsume plucks just beside the ryukaku, the far end from the ji, the
@@ -5182,7 +5642,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
     // string's own length: at 4.5 cm from the ryukaku, the strings above C6
     // would be plucked at their middle and lose every even partial, the
     // tone breaking above A5.
-    const double measuredOn = voice.extensionKey >= 0 ? voice.pitch.length : voice.length;
+    const double measuredOn = voice.extensionKey >= 0 ? rings.pitch.length : voice.length;
     const double distance = std::clamp((place + distanceSpread * deviation(0)) / measuredOn, 0.01, 0.5);
     const double position = 1.0 - distance;
     // The tsume meets a ringing string where it plucks and holds the stretch
@@ -5195,19 +5655,21 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
     if (sounding && tsume && speaking)
     {
         double before = 0.0, after = 0.0;
-        for (Loop* loop : { &voice.normal, &voice.parallel })
+        for (int plane = 0; plane < 2; ++plane)
         {
-            const double period = loop->whole + loop->fraction + loop->muteDelay
-                                + (loop->loopDelay - loop->restLineDelay);
-            const double lag = period - loop->whole;
+            const auto uPlane = static_cast<std::size_t>(plane);
+            const double period = voice.speaking.whole[uPlane] + rings.speakingCold.fraction[uPlane]
+                                + voice.speaking.muteDelay
+                                + (rings.speakingCold.loopDelay[uPlane] - rings.speakingCold.restLineDelay[uPlane]);
+            const double lag = period - voice.speaking.whole[uPlane];
             const double from = 0.5 * period * (1.0 - distance), to = 0.5 * period * (1.0 + distance);
             for (int k = 0; k < ceilInt(period); ++k)
             {
                 const double cover = std::clamp(std::min(to, k + 1.0) - std::max(from, static_cast<double>(k)), 0.0, 1.0);
-                float& arriving = loop->pending[static_cast<std::size_t>((loop->write + k) & (delayCapacity - 1))];
+                float& arriving = rings.speaking.pending[uPlane][static_cast<std::size_t>((voice.speaking.write + k) & (delayCapacity - 1))];
                 const int j = nearestInt(k - lag);
-                float* inLine = j >= 0 && j < loop->whole
-                    ? &loop->line[static_cast<std::size_t>((loop->write - loop->whole + j) & (delayCapacity - 1))]
+                float* inLine = j >= 0 && j < voice.speaking.whole[uPlane]
+                    ? &rings.speaking.line[static_cast<std::size_t>((voice.speaking.write - voice.speaking.whole[uPlane] + j) & (delayCapacity - 1))][uPlane]
                     : nullptr;
                 for (float* sample : { &arriving, inLine })
                 {
@@ -5220,7 +5682,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
             }
         }
         // The running energy keeps what the contact left.
-        voice.scaleSquares(before > 0.0 ? static_cast<float>(after / before) : 1.0f);
+        voice.scaleSquares(rings.squares, before > 0.0 ? static_cast<float>(after / before) : 1.0f);
     }
     // The player evens the scale by what is heard (StringSpec::touch), and
     // the keys between and above the strings' own notes too
@@ -5336,13 +5798,10 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
         if (voice.muted)
             dspMath::SinCos(w, sinW, cosW);
         const double delay = voice.muted ? dspMath::Atan2(a * sinW, 1.0 - a * cosW) / w : 0.0;
-        for (Loop* loop : { &voice.normal, &voice.parallel })
-        {
-            if (!voice.muted)
-                loop->muteState = 0.0;
-            loop->muteCoefficient = a;
-            loop->muteDelay = delay;
-        }
+        if (!voice.muted)
+            voice.speaking.muteState = Double2::Splat(0.0);
+        voice.speaking.muteCoefficient = a;
+        voice.speaking.muteDelay = delay;
     }
 
     // A key struck again while it is still down (two overlapping notes of
@@ -5361,7 +5820,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
     // in each plane; the flexible-triangle energy is retained as a negligible
     // approximation at koto stiffnesses B <= 5e-4) and the bend. The wave is
     // laid over that period, so its first round trip meets its own return.
-    double releasedEnergy = History::EnergySum(voice.squares.data(), voice.squaresIndex, voice.roundTrip);
+    double releasedEnergy = History::EnergySum(rings.squares.data(), voice.squaresIndex, voice.roundTrip);
     releasedEnergy /= voice.roundTrip;
     const double length = voice.length;
     const double frequency = voice.frequency;
@@ -5382,23 +5841,25 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
     // over the unpressed period.
     const double releasedRatio = (tensionModulation_ ? 1.0 + voice.glidePerEnergy * releasedEnergy : 1.0)
                                * s.bend * voice.pressRatio * voice.handRatio;
-    voice.setLoopsRatio(releasedRatio, true);
+    State::setLoopsRatio(voice, rings, releasedRatio, true);
     const int releasedRoundTrip = std::clamp(
         nearestInt(sampleRate_ / (voice.frequency * releasedRatio)), 1, voice.longestRoundTrip);
     while (voice.roundTrip < releasedRoundTrip)
     {
         ++voice.roundTrip;
-        voice.squares[static_cast<std::size_t>((voice.squaresIndex - voice.roundTrip) & (delayCapacity - 1))] = 0.0f;
+        rings.squares[static_cast<std::size_t>((voice.squaresIndex - voice.roundTrip) & (delayCapacity - 1))] = 0.0f;
     }
     voice.roundTrip = releasedRoundTrip;
 
     // Left of the ji the stroke plucks the rest of the string, from the ji
     // to the unkaku, and the speaking length rings on.
     const bool rest = (style & leftStroke) != 0;
+    LoopPair& targetPair = rest ? voice.rest : voice.speaking;
+    LoopRings& targetRings = rest ? rings.rest : rings.speaking;
+    const LoopCold& targetCold = rest ? rings.restCold : rings.speakingCold;
     for (int plane = 0; plane < 2; ++plane)
     {
-        Loop& loop = rest ? (plane == 0 ? voice.leftNormal : voice.leftParallel)
-                          : (plane == 0 ? voice.normal : voice.parallel);
+        const auto uPlane = static_cast<std::size_t>(plane);
         const double waveSpeed = 2.0 * length * frequency;
         const double segment = rest ? voice.leftLength : length;
         const double pluckPoint = rest ? std::min(leftDistance, 0.5 * segment) : position * length;
@@ -5426,7 +5887,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
         // Fixed capacity covers every supported key, rate and downward
         // gesture. Bound a future/custom design too, before indexing the
         // scratch wave; clipping only its count would change the wave shape.
-        const double period = std::min(loop.loopDelay / releasedRatio, static_cast<double>(delayCapacity - 8));
+        const double period = std::min(targetCold.loopDelay[uPlane] / releasedRatio, static_cast<double>(delayCapacity - 8));
         const int count = static_cast<int>(dspMath::Ceil(period));
         const double cellLength = 2.0 * segment / period;
         std::array<double, delayCapacity>& wave = s.pluckWave;
@@ -5466,8 +5927,8 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
         }
         mean /= count;
         const double firstSample = History::AddFirstTrip(
-            wave.data(), count, mean, loop.pending.data(), loop.write, loop.pendingAhead,
-            voice.squares.data(), voice.squaresIndex, rest ? 0 : voice.roundTrip,
+            wave.data(), count, mean, targetRings.pending[uPlane].data(), targetPair.write, targetPair.pendingAhead[uPlane],
+            rings.squares.data(), voice.squaresIndex, rest ? 0 : voice.roundTrip,
             [](double value) { return ringSquare(value * value); });
         // The held force stood on the bridge before the release: the body
         // starts deflected under it, so only what the release changes
@@ -5484,7 +5945,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
             preload[voice.tipCoordinate()] += heldForce;
         }
     }
-    voice.squaresSum = History::EnergySum(voice.squares.data(), voice.squaresIndex, voice.roundTrip);
+    voice.squaresSum = History::EnergySum(rings.squares.data(), voice.squaresIndex, voice.roundTrip);
     voice.energy = voice.squaresSum / voice.roundTrip;
     ModeBank& bank = s.bank;
     const auto c0 = static_cast<std::size_t>(voice.ji);
@@ -5605,11 +6066,10 @@ ACUKOTO_NOINLINE void AcukotoEngine::sleep() noexcept
     for (int index = 0; index < stringCount_; ++index)
     {
         auto& voice = s.strings[static_cast<std::size_t>(index)];
-        voice.normal.silence();
-        voice.parallel.silence();
-        voice.leftNormal.silence();
-        voice.leftParallel.silence();
-        voice.clearSquares();
+        auto& rings = s.stringRings[static_cast<std::size_t>(index)];
+        voice.speaking.silence(rings.speaking);
+        voice.rest.silence(rings.rest);
+        voice.clearSquares(rings.squares);
         voice.energy = 0.0;
         if (voice.plucked || voice.pluckedLeft)
         {
@@ -5667,6 +6127,7 @@ ACUKOTO_NOINLINE void AcukotoEngine::runControlTick() noexcept
     for (int index = 0; index < count; ++index)
     {
         State::StringVoice& voice = s.strings[static_cast<std::size_t>(index)];
+        State::StringRings& rings = s.stringRings[static_cast<std::size_t>(index)];
         // The rest stretch has its own silence witness. The
         // speaking energy can vanish much sooner after a left
         // pluck, but a hand must also leave that rest stretch once
@@ -5741,11 +6202,11 @@ ACUKOTO_NOINLINE void AcukotoEngine::runControlTick() noexcept
                          * s.bendSmoothing;
         const double ratio = (tensionModulation_
             ? 1.0 + voice.glidePerEnergy * voice.energy : 1.0) * s.bend * press * voice.handRatio;
-        voice.setLoopsRatio(ratio);
+        State::setLoopsRatio(voice, rings, ratio);
         // The mean follows the period the bend and the glide set.
         const int roundTrip = std::clamp(nearestInt(sampleRate_ / (voice.frequency * ratio)),
                                          1, voice.longestRoundTrip);
-        History::ResizeEnergyWindow(voice.squares.data(), voice.squaresIndex, roundTrip,
+        History::ResizeEnergyWindow(rings.squares.data(), voice.squaresIndex, roundTrip,
                                     voice.roundTrip, voice.squaresSum);
     }
 }
@@ -5785,17 +6246,12 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
         BarVector drive {};
         for (int index = 0; index < count; ++index)
         {
-            State::StringVoice& voice = s.strings[static_cast<std::size_t>(index)];
+            const auto idx = static_cast<std::size_t>(index);
+            State::StringVoice& voice = s.strings[idx];
+            State::StringRings& rings = s.stringRings[idx];
             double vn, vp, ln, lp;
-#if defined(__clang__) || defined(__GNUC__)
-            Loop::readPair(voice.normal, voice.parallel, vn, vp);
-            Loop::readPair(voice.leftNormal, voice.leftParallel, ln, lp);
-#else
-            vn = voice.normal.read();
-            vp = voice.parallel.read();
-            ln = voice.leftNormal.read();
-            lp = voice.leftParallel.read();
-#endif
+            voice.speaking.read(rings.speaking, vn, vp);
+            voice.rest.read(rings.rest, ln, lp);
             if (voice.pluckedLeft)
             {
                 if (ln * ln + lp * lp > idleEnergy)
@@ -5803,17 +6259,17 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
                 else if (voice.leftQuietSamples < silencePeriod)
                     ++voice.leftQuietSamples;
             }
-            normalIn[static_cast<std::size_t>(index)] = vn;
-            parallelIn[static_cast<std::size_t>(index)] = vp;
-            leftNormalIn[static_cast<std::size_t>(index)] = ln;
-            leftParallelIn[static_cast<std::size_t>(index)] = lp;
+            normalIn[idx] = vn;
+            parallelIn[idx] = vp;
+            leftNormalIn[idx] = ln;
+            leftParallelIn[idx] = lp;
             const double twiceZ = 2.0 * voice.impedance;
             drive[static_cast<std::size_t>(voice.ji)] += twiceZ * (vn + ln);
             drive[voice.tipCoordinate()] += twiceZ * (vp + lp);
             // The loop's mean squared velocity over a round trip; both
             // directions' slopes count, hence the factor in glidePerEnergy.
             const float square = ringSquare(vn * vn + vp * vp);
-            History::PushEnergy(voice.squares.data(), voice.squaresIndex, voice.roundTrip,
+            History::PushEnergy(rings.squares.data(), voice.squaresIndex, voice.roundTrip,
                                 voice.squaresSum, square);
         }
 
@@ -5924,16 +6380,17 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
         {
             const auto idx = static_cast<std::size_t>(index);
             State::StringVoice& voice = s.strings[idx];
+            State::StringRings& rings = s.stringRings[idx];
             const double heave = velocity[static_cast<std::size_t>(voice.ji)];
             const double rock = velocity[voice.tipCoordinate()];
-            const int write = voice.normal.write;
+            const int write = voice.speaking.write;
             const auto slot = static_cast<std::size_t>(write);
             const int nextWrite = (write + 1) & (delayCapacity - 1);
-            voice.normal.line[slot] = static_cast<float>(normalIn[idx] - heave);
-            voice.parallel.line[slot] = static_cast<float>(parallelIn[idx] - rock);
-            voice.leftNormal.line[slot] = static_cast<float>(leftNormalIn[idx] - heave);
-            voice.leftParallel.line[slot] = static_cast<float>(leftParallelIn[idx] - rock);
-            voice.normal.write = voice.parallel.write = voice.leftNormal.write = voice.leftParallel.write = nextWrite;
+            rings.speaking.line[slot][0] = static_cast<float>(normalIn[idx] - heave);
+            rings.speaking.line[slot][1] = static_cast<float>(parallelIn[idx] - rock);
+            rings.rest.line[slot][0] = static_cast<float>(leftNormalIn[idx] - heave);
+            rings.rest.line[slot][1] = static_cast<float>(leftParallelIn[idx] - rock);
+            voice.speaking.write = voice.rest.write = nextWrite;
         }
 
         // Far-field pressure: rho / (4 pi r) times the volume acceleration,
@@ -6012,6 +6469,7 @@ AcukotoEngine::StringReport AcukotoEngine::stringReport(int string) const noexce
     if (string < 0 || string >= stringCount_)
         return report;
     const auto& voice = state_->strings[static_cast<std::size_t>(string)];
+    const auto& rings = state_->stringRings[static_cast<std::size_t>(string)];
     const auto& spec = state_->instrument.strings[static_cast<std::size_t>(string)];
     report.midiNote = voice.midiNote;
     report.frequency = voice.frequency;
@@ -6020,10 +6478,10 @@ AcukotoEngine::StringReport AcukotoEngine::stringReport(int string) const noexce
     report.inharmonicity = voice.inharmonicity;
     report.stress = voice.tension / (0.25 * pi * spec.diameter * spec.diameter);
     report.intrinsicT60 = voice.intrinsicT60;
-    report.dispersion = voice.normal.dispersion;
-    report.dispersionStages = voice.normal.dispersionStages;
-    report.dispersionPairs = voice.normal.dispersionPairs;
-    report.dispersionCents = voice.normal.dispersionCents;
+    report.dispersion = voice.speaking.dispersion[0];
+    report.dispersionStages = voice.speaking.dispersionStages;
+    report.dispersionPairs = voice.speaking.dispersionPairs;
+    report.dispersionCents = rings.speakingCold.dispersionCents;
     return report;
 }
 

@@ -143,28 +143,37 @@ void longestCoversTheControls(const acukoto::InstrumentSpec& instrument, double 
     for (int index = 0; index < engine->stringCount(); ++index)
     {
         auto& voice = s.strings[static_cast<std::size_t>(index)];
+        auto& rings = s.stringRings[static_cast<std::size_t>(index)];
         const auto sweep = [&] (const auto& pitch, int key)
         {
-            voice.normal.apply(pitch.planes[0]);
-            voice.parallel.apply(pitch.planes[1]);
-            voice.leftNormal.apply(voice.left[0]);
-            voice.leftParallel.apply(voice.left[1]);
+            voice.speaking.apply(pitch.planes[0], pitch.planes[1], rings.speaking, rings.speakingCold);
+            voice.rest.apply(rings.left[0], rings.left[1], rings.rest, rings.restCold);
             for (int step = 0; step <= 40 * 16; ++step)
             {
                 const double ratio = lowestRatio * std::pow(2.0, step / (12.0 * 16.0));
-                voice.setLoopsRatio(ratio);
-                for (const acukoto::Loop* loop : { &voice.normal, &voice.parallel, &voice.leftNormal, &voice.leftParallel })
-                    check(loop->whole + loop->fraction < loop->longest - 0.5,
+                s.setLoopsRatio(voice, rings, ratio);
+                for (int lane = 0; lane < 2; ++lane)
+                {
+                    const auto uLane = static_cast<std::size_t>(lane);
+                    check(voice.speaking.whole[uLane] + rings.speakingCold.fraction[uLane] < voice.speaking.longest[uLane] - 0.5,
                           "a line reaches its longest (rate, key, ratio)", rate, key, ratio);
+                    check(voice.rest.whole[uLane] + rings.restCold.fraction[uLane] < voice.rest.longest[uLane] - 0.5,
+                          "a line reaches its longest (rate, key, ratio)", rate, key, ratio);
+                }
                 check(acukoto::nearestInt(rate / (pitch.planes[0].frequency * ratio)) < voice.longestRoundTrip,
                       "a round trip reaches its longest (rate, key, ratio)", rate, key, ratio);
             }
             // And the reach is what the tap's reads need.
-            for (const acukoto::Loop* loop : { &voice.normal, &voice.parallel, &voice.leftNormal, &voice.leftParallel })
-                check(loop->reach() <= acukoto::delayCapacity && loop->reach() >= loop->whole + 2,
-                      "a loop's reach", rate, key, loop->reach());
+            for (int lane = 0; lane < 2; ++lane)
+            {
+                const auto uLane = static_cast<std::size_t>(lane);
+                check(voice.speaking.reach(lane) <= acukoto::delayCapacity && voice.speaking.reach(lane) >= voice.speaking.whole[uLane] + 2,
+                      "a loop's reach", rate, key, voice.speaking.reach(lane));
+                check(voice.rest.reach(lane) <= acukoto::delayCapacity && voice.rest.reach(lane) >= voice.rest.whole[uLane] + 2,
+                      "a loop's reach", rate, key, voice.rest.reach(lane));
+            }
         };
-        sweep(voice.pitch, -1);
+        sweep(rings.pitch, -1);
         for (int key = acukoto::lowestKey; key <= acukoto::highestKey; ++key)
             if (s.extensionString[static_cast<std::size_t>(key)] == index)
                 sweep(s.extension[static_cast<std::size_t>(key)], key);
@@ -178,11 +187,17 @@ void fillUntouched(acukoto::AcukotoEngine& engine, float value)
     for (int index = 0; index < engine.stringCount(); ++index)
     {
         auto& voice = s.strings[static_cast<std::size_t>(index)];
-        for (acukoto::Loop* loop : { &voice.normal, &voice.parallel, &voice.leftNormal, &voice.leftParallel })
-            for (int behind = loop->reach() + 1; behind <= acukoto::delayCapacity; ++behind)
-                loop->line[static_cast<std::size_t>((loop->write - behind) & mask)] = value;
+        auto& rings = s.stringRings[static_cast<std::size_t>(index)];
+        const auto fillPair = [&](const acukoto::LoopPair& pair, acukoto::LoopRings& pairRings)
+        {
+            for (int lane = 0; lane < 2; ++lane)
+                for (int behind = pair.reach(lane) + 1; behind <= acukoto::delayCapacity; ++behind)
+                    pairRings.line[static_cast<std::size_t>((pair.write - behind) & mask)][static_cast<std::size_t>(lane)] = value;
+        };
+        fillPair(voice.speaking, rings.speaking);
+        fillPair(voice.rest, rings.rest);
         for (int behind = voice.longestRoundTrip + 1; behind <= acukoto::delayCapacity; ++behind)
-            voice.squares[static_cast<std::size_t>((voice.squaresIndex - behind) & mask)] = value * value;
+            rings.squares[static_cast<std::size_t>((voice.squaresIndex - behind) & mask)] = value * value;
     }
     protocodus::dsp::reverbs::AcousticCaptureRoomTestAccess::visitRings(s.room, [value](auto& ring, int reach) {
         std::fill(ring.begin() + reach, ring.end(), value);
@@ -199,17 +214,32 @@ void clearedIsZero(acukoto::AcukotoEngine& engine, const char* after)
             count += ring[static_cast<std::size_t>((cursor - behind) & (static_cast<int>(ring.size()) - 1))] != 0.0f;
         return count;
     };
+    const auto nonZeroLineLane = [] (const auto& line, int lane, int cursor, int reach)
+    {
+        int count = 0;
+        for (int behind = 1; behind <= reach; ++behind)
+            count += line[static_cast<std::size_t>((cursor - behind) & mask)][static_cast<std::size_t>(lane)] != 0.0f;
+        return count;
+    };
     auto& s = acukoto::AcukotoEngineTestAccess::state(engine);
     for (int index = 0; index < engine.stringCount(); ++index)
     {
         auto& voice = s.strings[static_cast<std::size_t>(index)];
-        for (const acukoto::Loop* loop : { &voice.normal, &voice.parallel, &voice.leftNormal, &voice.leftParallel })
+        auto& rings = s.stringRings[static_cast<std::size_t>(index)];
+        const auto checkPair = [&](const acukoto::LoopPair& pair, const acukoto::LoopRings& pairRings)
         {
-            check(nonZero(loop->line, loop->write, loop->reach()) == 0, after, index, loop->write, loop->reach());
-            check(nonZero(loop->pending, 0, acukoto::delayCapacity) == 0 && loop->pendingAhead == 0,
-                  after, index, loop->pendingAhead);
-        }
-        check(nonZero(voice.squares, voice.squaresIndex, voice.longestRoundTrip) == 0 && voice.squaresSum == 0.0,
+            for (int lane = 0; lane < 2; ++lane)
+            {
+                const auto uLane = static_cast<std::size_t>(lane);
+                check(nonZeroLineLane(pairRings.line, lane, pair.write, pair.reach(lane)) == 0,
+                      after, index, pair.write, pair.reach(lane));
+                check(nonZero(pairRings.pending[uLane], 0, acukoto::delayCapacity) == 0 && pair.pendingAhead[uLane] == 0,
+                      after, index, pair.pendingAhead[uLane]);
+            }
+        };
+        checkPair(voice.speaking, rings.speaking);
+        checkPair(voice.rest, rings.rest);
+        check(nonZero(rings.squares, voice.squaresIndex, voice.longestRoundTrip) == 0 && voice.squaresSum == 0.0,
               after, index, voice.squaresIndex, voice.longestRoundTrip);
     }
     protocodus::dsp::reverbs::AcousticCaptureRoomTestAccess::visitRings(s.room, [&](const auto& ring, int reach) {
@@ -359,8 +389,9 @@ void beyondTheRoundTrip(acukoto::AcukotoEngine& engine, Visit visit)
     for (int index = 0; index < engine.stringCount(); ++index)
     {
         auto& voice = s.strings[static_cast<std::size_t>(index)];
+        auto& rings = s.stringRings[static_cast<std::size_t>(index)];
         for (int behind = voice.longestRoundTrip + 1; behind <= acukoto::delayCapacity; ++behind)
-            visit(voice.squares[static_cast<std::size_t>((voice.squaresIndex - behind) & mask)]);
+            visit(rings.squares[static_cast<std::size_t>((voice.squaresIndex - behind) & mask)]);
     }
 }
 
