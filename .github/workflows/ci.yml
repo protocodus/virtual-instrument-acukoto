@@ -24,9 +24,7 @@ jobs:
           submodules: recursive
 
       - name: Install Ninja
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build
+        run: ./scripts/apt-install.sh ninja-build
 
       - name: Set up Python for the demo-source check
         id: python
@@ -116,9 +114,7 @@ jobs:
 
       # Clang's sanitizer and libFuzzer runtimes ship in libclang-rt-18-dev.
       - name: Install Ninja and Clang's runtimes
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build libclang-rt-18-dev
+        run: ./scripts/apt-install.sh ninja-build libclang-rt-18-dev
 
       # The fuzz tier is Acukoto.DspFuzz, a two-minute fixed-seed libFuzzer run.
       - name: Configure the instrumented DSP, tests and libFuzzer target
