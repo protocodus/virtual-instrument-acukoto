@@ -3269,9 +3269,13 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
     // ---- The junction ---------------------------------------------------
     // Match ModalBank's single-precision sqrt(b0) * shape products so Y0 and
     // strikeMobility agree with the bank's float drive/pull tables.
+    // designBody() never returns more than maxModes; the local bound says so
+    // to the optimiser too, which otherwise follows ModalBank's own clamp in
+    // SetActiveDimensions() to a 401st mode (GCC 13 -Warray-bounds at -O3).
+    const int modeCount = std::min(s.modeCount, maxModes);
     BarMatrix y0m {};
     s.strikeMobility = {};
-    for (int index = 0; index < s.modeCount; ++index)
+    for (int index = 0; index < modeCount; ++index)
     {
         const Mode& mode = s.modes[static_cast<std::size_t>(index)];
         const double root = mode.b0 > 0.0 ? fastSqrt(mode.b0) : 0.0;
@@ -3291,9 +3295,9 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
     s.immediateMobilityTransposed = y0m.Transposed();
     ModeBank& bank = s.bank;
     bank.ClearAll();
-    bank.SetActiveDimensions(static_cast<std::size_t>(s.modeCount), barCoordinates);
+    bank.SetActiveDimensions(static_cast<std::size_t>(modeCount), barCoordinates);
     s.strikeShape = {};
-    for (int index = 0; index < s.modeCount; ++index)
+    for (int index = 0; index < modeCount; ++index)
     {
         const Mode& mode = s.modes[static_cast<std::size_t>(index)];
         const auto k = static_cast<std::size_t>(index);
