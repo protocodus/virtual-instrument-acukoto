@@ -1,6 +1,7 @@
 #include "AcukotoEngine.h"
 #include "ProtocodusDSP/Control/Drift.h"
 #include "ProtocodusDSP/Control/Smoother.h"
+#include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Filters/StringDispersion.h"
 #include "ProtocodusDSP/Filters/StringFilterResponse.h"
@@ -2938,8 +2939,7 @@ struct AcukotoEngine::State
         double to { 0.0 };
         bool twoWay { false };
         double force { 0.0 };  // N rms at the envelope's peak
-        double b0 { 0.0 }, b2 { 0.0 }, a1 { 0.0 }, a2 { 0.0 };
-        double x1 { 0.0 }, x2 { 0.0 }, y1 { 0.0 }, y2 { 0.0 };
+        protocodus::dsp::filters::Biquad filter {};
         float pluckAtEnd { 0.0f };  // a velocity, or 0
     };
 
@@ -3964,15 +3964,11 @@ void AcukotoEngine::startScrape(bool suri, float velocity) noexcept
         // a second-order band-pass is (pi / 2) f0 / Q.
         const double centre = std::min(suri ? suriCentre : chirashiCentre, 0.4 * sampleRate_);
         const double q = suri ? suriQ : chirashiQ;
-        const double w0 = 2.0 * pi * centre / sampleRate_;
-        double sinW0 = 0.0, cosW0 = 0.0;
-        dspMath::SinCos(w0, sinW0, cosW0);
-        const double alpha = sinW0 / (2.0 * q);
         const double norm = fastSqrt(sampleRate_ * q / (pi * centre));
-        scrape.b0 = alpha / (1.0 + alpha) * norm;
-        scrape.b2 = -scrape.b0;
-        scrape.a1 = -2.0 * cosW0 / (1.0 + alpha);
-        scrape.a2 = (1.0 - alpha) / (1.0 + alpha);
+        scrape.filter = protocodus::dsp::filters::Design(
+            protocodus::dsp::filters::Shape::BandPass, centre, q, 0.0, sampleRate_);
+        scrape.filter.b0 *= norm;
+        scrape.filter.b2 = -scrape.filter.b0;
         scrape.force = (suri ? suriForce : chirashiForce) * s.instrument.pluckForce * touch * dspMath::Pow(v, 1.4);
         scrape.pluckAtEnd = suri ? 0.0f : velocity;
     }
@@ -3998,12 +3994,7 @@ ACUKOTO_NOINLINE void AcukotoEngine::runScrapes() noexcept
         const double stroke = scrape.twoWay ? (doubled >= 1.0 ? doubled - 1.0 : doubled) : t;
         const double length = voice.length;
         const double x = std::clamp(scrape.from + (scrape.to - scrape.from) * travel, 0.0, 0.8 * length);
-        const double noise = s.random.ClippedGaussian();
-        const double y = scrape.b0 * (noise - scrape.x2) - scrape.a1 * scrape.y1 - scrape.a2 * scrape.y2;
-        scrape.x2 = scrape.x1;
-        scrape.x1 = noise;
-        scrape.y2 = scrape.y1;
-        scrape.y1 = y;
+        const double y = scrape.filter.Process(s.random.ClippedGaussian());
         const double force = scrape.force * dspMath::Sin(pi * stroke) * y;
         const double baseWave = force / (2.0 * voice.impedance);
         for (int plane = 0; plane < 2; ++plane)
@@ -4911,7 +4902,7 @@ ACUKOTO_NOINLINE void AcukotoEngine::runControlTick() noexcept
     const int count = stringCount_;
     const int silencePeriod = static_cast<int>(0.5 * sampleRate_);
     s.controlCountdown = controlPeriod - 1;
-    s.bend += (s.bendTarget - s.bend) * s.bendSmoothing;
+    s.bend = protocodus::dsp::control::SettlingGlide(s.bend, s.bendTarget, s.bendSmoothing);
     runSways();
     for (int index = 0; index < count; ++index)
     {
@@ -4988,8 +4979,8 @@ ACUKOTO_NOINLINE void AcukotoEngine::runControlTick() noexcept
             voice.pressWaver.Reset();
         }
         // The hand's press follows it as the bend does.
-        voice.handRatio += ((index == s.handString ? s.handTarget : 1.0) - voice.handRatio)
-                         * s.bendSmoothing;
+        voice.handRatio = protocodus::dsp::control::SettlingGlide(
+            voice.handRatio, index == s.handString ? s.handTarget : 1.0, s.bendSmoothing);
         const double ratio = (tensionModulation_
             ? 1.0 + voice.glidePerEnergy * voice.energy : 1.0) * s.bend * press * voice.handRatio;
         State::setLoopsRatio(voice, rings, ratio);
