@@ -54,6 +54,10 @@ public:
     void reset() noexcept;
 
     void setInstrument(int index) noexcept;
+    // Offline physical-mechanism ablation toggles (A..F listening set).
+    // Configure before prepare(), or while stopped (re-prepares engines).
+    void setPhysicalRealism(const PhysicalRealism& realism);
+    [[nodiscard]] const PhysicalRealism& physicalRealism() const noexcept { return realism_; }
     // Applies to every instrument, so a switch keeps the player's settings.
     void setControls(const PlayingControls& controls) noexcept;
     void noteOn(int midiNote, float velocity) noexcept;
@@ -71,6 +75,7 @@ public:
     [[nodiscard]] const AcukotoEngine& engine() const noexcept { return *engines_[static_cast<std::size_t>(active_)]; }
     // An instrument's own way of playing (its preset's PlayingControls).
     [[nodiscard]] static PlayingControls defaultControls(int index) noexcept;
+    [[nodiscard]] static PlayingControls defaultControls(int index, const PhysicalRealism& realism) noexcept;
 
     // Keep the public design constants tied to the same profile used by prepare().
     using DecimatorProfile = protocodus::dsp::oversampling::Kaiser31;
@@ -119,6 +124,10 @@ private:
     int silentPushes_ { 0 };
     int stageSilence_ { 0 };
     bool sustain_ { false };
+    bool prepared_ { false };
+    double hostRate_ { 48000.0 };
+    int requestedOversampling_ { 1 };
+    PhysicalRealism realism_ {};
     Decimator decimator_ {};
     std::array<std::array<float, 64 * maxOversampling>, 2> fast_ {};
     protocodus::OutputStage<2> stage_ {};

@@ -120,10 +120,10 @@ constexpr StringSpec koto(int midiNote, double cents, double spread, double touc
 // spreads are the standard deviation among the six (Fig. 8), largest at the
 // minor seconds; string 1 is everyone's reference.
 constexpr std::array<StringSpec, maxStrings> hirajoshi {{
-    koto(50, 0.0, 0.0, 1.249), koto(55, -1.7, 0.8, 1.034), koto(57, 0.9, 1.8, 0.984), koto(58, -5.1, 2.7, 1.297),
-    koto(62, 1.0, 2.0, 1.109), koto(63, -11.3, 4.2, 0.831), koto(67, -1.1, 2.0, 0.954), koto(69, 2.1, 1.7, 0.898),
-    koto(70, -4.6, 2.8, 0.961), koto(74, 2.0, 2.0, 0.818), koto(75, -9.7, 4.3, 0.747), koto(79, 2.2, 2.6, 1.083),
-    koto(81, 5.3, 2.1, 1.209)
+    koto(50, 0.0, 0.0, 1.239), koto(55, -1.7, 0.8, 1.028), koto(57, 0.9, 1.8, 1.048), koto(58, -5.1, 2.7, 1.328),
+    koto(62, 1.0, 2.0, 1.155), koto(63, -11.3, 4.2, 0.750), koto(67, -1.1, 2.0, 1.026), koto(69, 2.1, 1.7, 0.890),
+    koto(70, -4.6, 2.8, 0.979), koto(74, 2.0, 2.0, 0.887), koto(75, -9.7, 4.3, 0.732), koto(79, 2.2, 2.6, 1.049),
+    koto(81, 5.3, 2.1, 1.072)
 }};
 
 // Hankumoijoshi: hirajoshi with string 8 lowered a semitone and string 9
@@ -133,10 +133,10 @@ constexpr std::array<StringSpec, maxStrings> hirajoshi {{
 // 9, C5, a perfect fourth above 7. Their spreads add 7's to a minor second's
 // own (4's and 6's over 3's and 5's, 2.9 cents) and to a fourth's (2's, 0.8).
 constexpr std::array<StringSpec, maxStrings> hankumoijoshi {{
-    koto(50, 0.0, 0.0, 1.333), koto(55, -1.7, 0.8, 1.084), koto(57, 0.9, 1.8, 0.943), koto(58, -5.1, 2.7, 1.221),
-    koto(62, 1.0, 2.0, 1.117), koto(63, -11.3, 4.2, 0.856), koto(67, -1.1, 2.0, 0.978), koto(68, -10.2, 3.5, 0.993),
-    koto(72, -3.1, 2.2, 0.690), koto(74, 2.0, 2.0, 0.843), koto(75, -9.7, 4.3, 0.813), koto(79, 2.2, 2.6, 1.228),
-    koto(81, 5.3, 2.1, 1.116)
+    koto(50, 0.0, 0.0, 1.289), koto(55, -1.7, 0.8, 1.067), koto(57, 0.9, 1.8, 1.011), koto(58, -5.1, 2.7, 1.225),
+    koto(62, 1.0, 2.0, 1.160), koto(63, -11.3, 4.2, 0.780), koto(67, -1.1, 2.0, 1.030), koto(68, -10.2, 3.5, 1.013),
+    koto(72, -3.1, 2.2, 0.765), koto(74, 2.0, 2.0, 0.886), koto(75, -9.7, 4.3, 0.776), koto(79, 2.2, 2.6, 1.135),
+    koto(81, 5.3, 2.1, 1.040)
 }};
 
 // The body. Coaldrake's koto is 1.83 m long (ICA 2019); a 1981 Yamada-style
@@ -232,6 +232,79 @@ inline constexpr InstrumentSpec kotoHankumoijoshi {
 
 inline constexpr std::array<const InstrumentSpec*, 2> presets {{
     &kotoHirajoshi, &kotoHankumoijoshi
+}};
+
+namespace detail
+{
+// Frozen 1.0.0 baseline touches so single-mechanism isolates C..F and none()
+// compare on top of the exact 1.0.0 per-string and per-key touch calibration.
+inline constexpr std::array<StringSpec, maxStrings> baselineHirajoshi {{
+    koto(50, 0.0, 0.0, 1.249), koto(55, -1.7, 0.8, 1.034), koto(57, 0.9, 1.8, 0.984), koto(58, -5.1, 2.7, 1.297),
+    koto(62, 1.0, 2.0, 1.109), koto(63, -11.3, 4.2, 0.831), koto(67, -1.1, 2.0, 0.954), koto(69, 2.1, 1.7, 0.898),
+    koto(70, -4.6, 2.8, 0.961), koto(74, 2.0, 2.0, 0.818), koto(75, -9.7, 4.3, 0.747), koto(79, 2.2, 2.6, 1.083),
+    koto(81, 5.3, 2.1, 1.209)
+}};
+
+inline constexpr std::array<StringSpec, maxStrings> baselineHankumoijoshi {{
+    koto(50, 0.0, 0.0, 1.333), koto(55, -1.7, 0.8, 1.084), koto(57, 0.9, 1.8, 0.943), koto(58, -5.1, 2.7, 1.221),
+    koto(62, 1.0, 2.0, 1.117), koto(63, -11.3, 4.2, 0.856), koto(67, -1.1, 2.0, 0.978), koto(68, -10.2, 3.5, 0.993),
+    koto(72, -3.1, 2.2, 0.690), koto(74, 2.0, 2.0, 0.843), koto(75, -9.7, 4.3, 0.813), koto(79, 2.2, 2.6, 1.228),
+    koto(81, 5.3, 2.1, 1.116)
+}};
+
+inline constexpr std::array<float, 128> baselineHirajoshiKeyTouches {{
+    1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f,
+    1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f,
+    1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f,
+    1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f,
+    1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f,
+    1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f,
+    1.000f, 1.000f, 1.000f, 1.041f, 1.301f, 0.988f, 1.095f, 1.000f,
+    0.821f, 1.000f, 1.000f, 0.870f, 0.775f, 0.704f, 1.000f, 1.000f,
+    1.185f, 1.197f, 1.044f, 1.000f, 1.030f, 1.000f, 1.000f, 0.861f,
+    0.771f, 0.574f, 1.000f, 1.000f, 1.206f, 0.855f, 0.974f, 1.000f,
+    1.026f, 1.000f, 0.781f, 0.838f, 0.672f, 0.962f, 0.948f, 1.109f,
+    0.852f, 1.234f, 1.504f, 1.259f, 0.936f, 1.032f, 0.913f, 0.911f,
+    0.819f, 1.218f, 1.179f, 1.628f, 1.234f, 1.695f, 1.864f, 1.827f,
+    1.138f, 1.829f, 2.476f, 1.970f, 2.452f, 1.000f, 1.000f, 1.000f,
+    1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f,
+    1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f
+}};
+
+inline constexpr std::array<float, 128> baselineHankumoijoshiKeyTouches {{
+    1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f,
+    1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f,
+    1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f,
+    1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f,
+    1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f,
+    1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f,
+    1.000f, 1.000f, 1.000f, 1.022f, 1.301f, 1.039f, 1.094f, 1.000f,
+    0.929f, 1.000f, 1.000f, 0.958f, 0.813f, 0.759f, 1.000f, 1.000f,
+    1.182f, 1.205f, 1.049f, 1.000f, 1.000f, 0.989f, 0.984f, 0.890f,
+    1.000f, 0.710f, 1.000f, 1.000f, 1.151f, 0.888f, 0.955f, 1.000f,
+    0.905f, 1.000f, 0.733f, 0.970f, 0.799f, 0.915f, 1.029f, 1.053f,
+    0.992f, 1.289f, 1.409f, 1.303f, 0.973f, 1.207f, 0.833f, 1.084f,
+    1.057f, 1.223f, 1.168f, 1.740f, 1.648f, 1.489f, 1.332f, 1.624f,
+    1.264f, 2.315f, 1.712f, 2.435f, 2.601f, 1.000f, 1.000f, 1.000f,
+    1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f,
+    1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 1.000f
+}};
+} // namespace detail
+
+using BaselineInstrumentSpec = InstrumentSpec;
+
+inline constexpr BaselineInstrumentSpec baselineKotoHirajoshi {
+    "Koto Hirajoshi", silk, 13, detail::baselineHirajoshi, detail::kotoBody,
+    Technique::Plectrum, 0.045, 0.3, 3.0, 0.25, 1.4, detail::baselineHirajoshiKeyTouches
+};
+
+inline constexpr BaselineInstrumentSpec baselineKotoHankumoijoshi {
+    "Koto Hankumoijoshi", silk, 13, detail::baselineHankumoijoshi, detail::kotoBody,
+    Technique::Plectrum, 0.045, 0.3, 3.0, 0.25, 1.4, detail::baselineHankumoijoshiKeyTouches
+};
+
+inline constexpr std::array<const InstrumentSpec*, 2> baselinePresets {{
+    &baselineKotoHirajoshi, &baselineKotoHankumoijoshi
 }};
 
 } // namespace acukoto

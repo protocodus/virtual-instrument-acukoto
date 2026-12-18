@@ -17,7 +17,13 @@ Performer::~Performer() = default;
 
 PlayingControls Performer::defaultControls(int index) noexcept
 {
-    const InstrumentSpec& spec = *presets[static_cast<std::size_t>(std::clamp(index, 0, instrumentCount - 1))];
+    return defaultControls(index, PhysicalRealism::all());
+}
+
+PlayingControls Performer::defaultControls(int index, const PhysicalRealism& realism) noexcept
+{
+    const auto& table = realism.allEnabled() ? presets : baselinePresets;
+    const InstrumentSpec& spec = *table[static_cast<std::size_t>(std::clamp(index, 0, instrumentCount - 1))];
     PlayingControls controls {};
     controls.technique = spec.technique;
     controls.pluckDistance = spec.pluckDistance;
@@ -29,21 +35,38 @@ PlayingControls Performer::defaultControls(int index) noexcept
     return controls;
 }
 
+void Performer::setPhysicalRealism(const PhysicalRealism& realism)
+{
+    if (realism == realism_)
+        return;
+    realism_ = realism;
+    for (auto& engine : engines_)
+        engine->setPhysicalRealism(realism_);
+    if (prepared_)
+        prepare(hostRate_, requestedOversampling_);
+}
+
 void Performer::prepare(double sampleRate, int oversampling)
 {
     sampleRate = usableRate(sampleRate);
+    hostRate_ = sampleRate;
+    requestedOversampling_ = oversampling;
+    prepared_ = true;
     factor_ = 1;
     while (factor_ * 2 <= std::min(oversampling, maxOversampling) && sampleRate * factor_ * 2 <= maxEngineRate)
         factor_ *= 2;
     DecimatorProfile::Prepare(decimator_, factor_);
     stage_.Prepare(sampleRate, protocodus::kVuGuard, protocodus::kTruePeakLimiter);
     stageSilence_ = stage_.DelaySamples() + 1;
+    const auto& activePresets = realism_.allEnabled() ? presets : baselinePresets;
     for (int index = 0; index < instrumentCount; ++index)
     {
         AcukotoEngine& engine = *engines_[static_cast<std::size_t>(index)];
+        engine.setPhysicalRealism(realism_);
         engine.prepare(sampleRate * factor_, index > 0 ? engines_[0].get() : nullptr);
-        if (engine.stringCount() == 0)
-            engine.setInstrument(*presets[static_cast<std::size_t>(index)], index > 0 ? engines_[0].get() : nullptr);
+        const InstrumentSpec& desired = *activePresets[static_cast<std::size_t>(index)];
+        if (engine.stringCount() == 0 || &engine.instrument() != &desired)
+            engine.setInstrument(desired, index > 0 ? engines_[0].get() : nullptr);
         engine.setControls(controls_);
         engine.reset();
     }

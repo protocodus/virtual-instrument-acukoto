@@ -89,6 +89,7 @@ int main(int argc, char** argv)
         double velocity = 0.7, seconds = 8.0, position = -1.0;
         std::map<int, double> positions;
         std::vector<int> flatten;
+        acukoto::PhysicalRealism realism = acukoto::PhysicalRealism::all();
         for (int i = 3; i < argc; ++i)
         {
             const std::string option = argv[i];
@@ -99,6 +100,16 @@ int main(int argc, char** argv)
             else if (option == "--velocity") velocity = std::atof(value.c_str());
             else if (option == "--seconds") seconds = std::atof(value.c_str());
             else if (option == "--distance") position = std::atof(value.c_str());
+            else if (option == "--mechanisms")
+            {
+                if (value == "all" || value == "B") realism = acukoto::PhysicalRealism::all();
+                else if (value == "none" || value == "A") realism = acukoto::PhysicalRealism::none();
+                else if (value == "C") realism = acukoto::PhysicalRealism::onlyC();
+                else if (value == "D") realism = acukoto::PhysicalRealism::onlyD();
+                else if (value == "E") realism = acukoto::PhysicalRealism::onlyE();
+                else if (value == "F") realism = acukoto::PhysicalRealism::onlyF();
+                else throw std::runtime_error("unknown --mechanisms " + value);
+            }
             else if (option == "--distances")
                 for (const std::string& item : split(value))
                 {
@@ -114,7 +125,8 @@ int main(int argc, char** argv)
                 throw std::runtime_error("unknown option " + option);
         }
 
-        acukoto::InstrumentSpec spec = *acukoto::presets[static_cast<std::size_t>(preset)];
+        const auto& table = realism.allEnabled() ? acukoto::presets : acukoto::baselinePresets;
+        acukoto::InstrumentSpec spec = *table[static_cast<std::size_t>(preset)];
         for (int index = 0; index < spec.stringCount; ++index)
         {
             int& note = spec.strings[static_cast<std::size_t>(index)].midiNote;
@@ -122,9 +134,10 @@ int main(int argc, char** argv)
                 --note;
         }
         auto engine = std::make_unique<acukoto::AcukotoEngine>();
+        engine->setPhysicalRealism(realism);
         engine->prepare(rate);
         engine->setInstrument(spec);
-        acukoto::PlayingControls controls = acukoto::Performer::defaultControls(preset);
+        acukoto::PlayingControls controls = acukoto::Performer::defaultControls(preset, realism);
         controls.room = 0.0;
         if (position > 0.0)
             controls.pluckDistance = position;

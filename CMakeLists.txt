@@ -41,6 +41,7 @@ link_libraries(Protocodus::DSP)
 add_library(AcukotoDSP STATIC
     ${ACUKOTO_DSP_SOURCES}
     Source/DSP/AcukotoEngine.h
+    Source/DSP/PhysicalRealism.h
     Source/DSP/PluckShape.h
     Source/DSP/AcukotoPerformer.h
     Source/DSP/AcukotoPresets.h
@@ -234,6 +235,11 @@ if(BUILD_TESTING)
     add_executable(AcukotoEnginePluckComplianceTests Tests/EnginePluckComplianceTests.cpp)
     target_include_directories(AcukotoEnginePluckComplianceTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source")
     add_test(NAME Acukoto.EnginePluckCompliance COMMAND AcukotoEnginePluckComplianceTests)
+
+    add_executable(AcukotoPhysicalRealismTests Tests/PhysicalRealismTests.cpp)
+    target_link_libraries(AcukotoPhysicalRealismTests PRIVATE AcukotoDSP)
+    add_test(NAME Acukoto.PhysicalRealism COMMAND AcukotoPhysicalRealismTests)
+    set_tests_properties(Acukoto.PhysicalRealism PROPERTIES TIMEOUT 300)
 
     # U11: every control reaches held and new notes after long play, through
     # the shared matrix's --reach (Tests/ParameterMatrix.h).

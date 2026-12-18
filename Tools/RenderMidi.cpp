@@ -170,12 +170,14 @@ void writeWav24(const std::string& path, const std::vector<float>& left,
         }
 }
 
-int report(int preset)
+int report(int preset, const acukoto::PhysicalRealism& realism)
 {
+    const auto& table = realism.allEnabled() ? acukoto::presets : acukoto::baselinePresets;
     acukoto::AcukotoEngine engine;
+    engine.setPhysicalRealism(realism);
     engine.prepare(48000.0);
-    engine.setInstrument(*acukoto::presets[static_cast<std::size_t>(preset)]);
-    std::printf("%s\n", acukoto::presets[static_cast<std::size_t>(preset)]->name);
+    engine.setInstrument(*table[static_cast<std::size_t>(preset)]);
+    std::printf("%s\n", table[static_cast<std::size_t>(preset)]->name);
     std::printf("string  note  f0(Hz)   T(N)   Z(kg/s)  B         stress(MPa)  intrinsic T60(s)  dispersion  stages  pairs  worst(cents)\n");
     for (int i = 0; i < engine.stringCount(); ++i)
     {
@@ -192,8 +194,19 @@ int report(int preset)
     }
     std::printf("\nbridge mobility |Y| (m/s/N) under the middle string's ji:\n");
     for (double f : { 100.0, 150.0, 200.0, 250.0, 300.0, 400.0, 500.0, 700.0, 1000.0, 1500.0, 2000.0, 3000.0, 5000.0, 8000.0 })
-        std::printf("  %6.0f Hz  %.4f\n", f, engine.bridgeMobilityMagnitude(f, 0.0));
+        std::printf("  %6.0f Hz  %.4f\n", f, engine.bridgeMobilityMagnitude(f, 0));
     return 0;
+}
+
+acukoto::PhysicalRealism parseMechanisms(const std::string& text)
+{
+    if (text == "all" || text == "B") return acukoto::PhysicalRealism::all();
+    if (text == "none" || text == "A") return acukoto::PhysicalRealism::none();
+    if (text == "C") return acukoto::PhysicalRealism::onlyC();
+    if (text == "D") return acukoto::PhysicalRealism::onlyD();
+    if (text == "E") return acukoto::PhysicalRealism::onlyE();
+    if (text == "F") return acukoto::PhysicalRealism::onlyF();
+    throw std::runtime_error("unknown --mechanisms value: " + text + " (expected all|none|A|B|C|D|E|F)");
 }
 
 } // namespace
@@ -203,11 +216,17 @@ int main(int argc, char** argv)
     try
     {
         if (argc >= 3 && std::string(argv[1]) == "--report")
-            return report(std::clamp(std::atoi(argv[2]), 0, acukoto::Performer::instrumentCount - 1));
+        {
+            acukoto::PhysicalRealism realism = acukoto::PhysicalRealism::all();
+            if (argc >= 5 && std::string(argv[3]) == "--mechanisms")
+                realism = parseMechanisms(argv[4]);
+            return report(std::clamp(std::atoi(argv[2]), 0, acukoto::Performer::instrumentCount - 1), realism);
+        }
         if (argc < 4)
         {
             std::cerr << "usage: RenderAcukotoMidi <preset 0-1> <input.mid> <output.wav> "
-                         "[--dry] [--no-sympathy] [--legato] [--tail seconds] [--rate hz]\n";
+                         "[--dry] [--no-sympathy] [--legato] [--tail seconds] [--rate hz] "
+                         "[--mechanisms all|none|A|B|C|D|E|F]\n";
             return 2;
         }
         const int preset = std::clamp(std::atoi(argv[1]), 0, acukoto::Performer::instrumentCount - 1);
@@ -216,6 +235,7 @@ int main(int argc, char** argv)
         bool dry = false, sympathy = true, legato = false;
         double tail = 2.5;
         int rate = 48000;
+        acukoto::PhysicalRealism realism = acukoto::PhysicalRealism::all();
         for (int i = 4; i < argc; ++i)
         {
             const std::string option = argv[i];
@@ -224,11 +244,13 @@ int main(int argc, char** argv)
             else if (option == "--legato") legato = true;
             else if (option == "--tail" && i + 1 < argc) tail = std::atof(argv[++i]);
             else if (option == "--rate" && i + 1 < argc) rate = std::atoi(argv[++i]);
+            else if (option == "--mechanisms" && i + 1 < argc) realism = parseMechanisms(argv[++i]);
         }
         auto performer = std::make_unique<acukoto::Performer>();
+        performer->setPhysicalRealism(realism);
         performer->prepare(rate);
         performer->setInstrument(preset);
-        acukoto::PlayingControls controls = acukoto::Performer::defaultControls(preset);
+        acukoto::PlayingControls controls = acukoto::Performer::defaultControls(preset, realism);
         if (dry)
             controls.room = 0.0;
         if (!sympathy)

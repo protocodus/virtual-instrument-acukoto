@@ -22,6 +22,8 @@
 
 #pragma once
 
+#include "PhysicalRealism.h"
+
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -246,6 +248,11 @@ public:
     // Ablation for listening: the hard pluck's pitch glide.
     void setTensionModulation(bool enabled) noexcept { tensionModulation_ = enabled; }
 
+    // Offline physical-mechanism ablation toggles (A..F listening set).
+    // Rebuilds setup state when called after setInstrument(); not real-time.
+    void setPhysicalRealism(const PhysicalRealism& realism);
+    [[nodiscard]] const PhysicalRealism& physicalRealism() const noexcept { return realism_; }
+
     void process(float* left, float* right, int numSamples) noexcept;
 
     [[nodiscard]] const InstrumentSpec& instrument() const noexcept;
@@ -369,6 +376,7 @@ private:
     double sampleRate_ { 48000.0 };
     int stringCount_ { 0 };
     bool tensionModulation_ { true };
+    PhysicalRealism realism_ {};
 };
 
 } // namespace acukoto

@@ -60,7 +60,7 @@ struct StrikeKey
 
 // The lowest string's note less twelve first: D2 to C#3 under a koto whose
 // lowest string is D3.
-inline constexpr std::array<StrikeKey, 12> strikeKeys {{
+inline constexpr std::array<StrikeKey, 12> baselineStrikeKeys {{
     { 0, StrikeSurface::Top, 0.28, 0.929 },
     { 0, StrikeSurface::Top, 0.62, 0.756 },
     { 0, StrikeSurface::NearSide, 0.45, 1.602 },
@@ -73,6 +73,21 @@ inline constexpr std::array<StrikeKey, 12> strikeKeys {{
     { 2, StrikeSurface::Top, 0.76, 0.740 },
     { 2, StrikeSurface::NearSide, 0.72, 0.747 },
     { 2, StrikeSurface::Back, 0.22, 0.307 },
+}};
+
+inline constexpr std::array<StrikeKey, 12> strikeKeys {{
+    { 0, StrikeSurface::Top, 0.28, 0.966 },
+    { 0, StrikeSurface::Top, 0.62, 0.784 },
+    { 0, StrikeSurface::NearSide, 0.45, 1.506 },
+    { 0, StrikeSurface::Back, 0.35, 0.655 },
+    { 1, StrikeSurface::Top, 0.22, 0.889 },
+    { 1, StrikeSurface::Top, 0.55, 0.740 },
+    { 1, StrikeSurface::NearSide, 0.33, 0.641 },
+    { 1, StrikeSurface::Back, 0.58, 0.458 },
+    { 2, StrikeSurface::Top, 0.40, 0.664 },
+    { 2, StrikeSurface::Top, 0.76, 0.699 },
+    { 2, StrikeSurface::NearSide, 0.72, 0.685 },
+    { 2, StrikeSurface::Back, 0.22, 0.284 },
 }};
 
 } // namespace acukoto

@@ -1,6 +1,8 @@
 #include "AcukotoEngine.h"
 #include "ProtocodusDSP/Control/Drift.h"
 #include "ProtocodusDSP/Control/Smoother.h"
+#include "ProtocodusDSP/Filters/AxialStretch.h"
+#include "ProtocodusDSP/Filters/AxialWave.h"
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Filters/StringDispersion.h"
@@ -15,9 +17,16 @@
 #include "ProtocodusDSP/Math/LinearAlgebra.h"
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Microphones/Microphone.h"
+#include "ProtocodusDSP/Microphones/ProximityMotion.h"
 #include "ProtocodusDSP/Modal/BridgeMatrix.h"
 #include "ProtocodusDSP/Modal/ModalBank.h"
+#include "ProtocodusDSP/Oscillators/StringRub.h"
+#include "ProtocodusDSP/Pickups/ContinuousPluckRelease.h"
+#include "ProtocodusDSP/Pickups/PickBendingProfile.h"
+#include "ProtocodusDSP/Pickups/PickRelease.h"
 #include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
+#include "ProtocodusDSP/Spatial/NearField.h"
 #include "AcukotoStrikes.h"
 #include "PluckShape.h"
 #if defined(ACUKOTO_RADIATION_DIAGNOSTICS)
@@ -59,6 +68,108 @@ constexpr double pairDistance = 1.2;
 constexpr double pairElevation = 40.0 * pi / 180.0;
 constexpr double pairSpacing = 0.17;
 constexpr double pairAngle = 55.0 * pi / 180.0;
+// Mechanism F studio close-ORTF pair placement & playing-zone acoustic centroid:
+//   studioPairDistance = 0.36 m [estimate]: solo concert koto close-ORTF overhead
+//     stand distance centered over the ji playing zone (0.35-0.45 m close-mic
+//     studio practice, inside Schoeps MK 4's proximity warmth zone) relative to
+//     the 1.2 m far-field calibration reference (pairDistance [spec]).
+//   jiCentroidShare = 0.36 [estimate]: geometric centre of the 13 ji bridges
+//     along the 1.83 m body (strings span x = 0.29 m at A5 to 1.37 m at D3,
+//     median G4 at 0.55 m, mean 0.66 m = 0.36 * length).
+constexpr double studioPairDistance = 0.36;
+constexpr double jiCentroidShare = 0.36;
+
+// Mechanism C internal wakari (transverse paulownia arch ribs inside the carved
+// ko ceiling) & porous tatami floor-gap soundhole acoustic loading:
+//   wakariPositions = { 0.44, 0.80, 1.17, 1.54 } m [reported]: Coaldrake
+//     (ICA 2019, Fig. 2 CT scan of concert koto; 1981 Yamada koto 4 struts).
+//   wakariWidth = 0.010 m [estimate]: 10 mm paulownia cross-strut width along
+//     the body axis x from CT cross-section proportions.
+//   wakariCrownHeight = 0.009 m [estimate]: 9 mm arched cross-brace crown depth
+//     beneath the 4.5 cm ko ceiling, feathered parabolically to zero at +-halfSpan
+//     so >88% of the cavity cross-section stays open for the 85 Hz air mode
+//     and corner breathing hinges are unpinned.
+//   tatamiFloorInertanceShare = 0.54 [estimate]: near-field reactive air-mass
+//     confinement factor of 55 mm woven igusa/rice-straw tatami flooring
+//     (AcukotoPresets.h:188) and finite body-end relief beneath the 8 cm -> 1 cm
+//     floor clearance wedge.
+constexpr std::array<double, 4> wakariPositions { 0.44, 0.80, 1.17, 1.54 };
+constexpr double wakariWidth = 0.010;
+constexpr double wakariCrownHeight = 0.009;
+constexpr double tatamiFloorInertanceShare = 0.54;
+
+// Mechanism D physical tsume & bare-finger release constants:
+//   tsumeEdgeRadius = 5.8e-5 m (0.058 mm) [estimate]: effective bevel slip
+//     radius of a polished ivory Yamada/Ikuta tsume (Ando 1989 [reported]),
+//     giving ~0.032 ms slip tau at mid-register mf (v = 0.5) via PickRelease::SlipPole.
+//   tsumeCornerEdgeRadius = 3.0e-5 m (0.030 mm) [estimate]: sharper corner bevel
+//     used on cornerStroke / tremolo strokes (half the main edge radius, matching
+//     cornerContact / contact = 1 mm / 2 mm).
+//   tsumeForceSlipExponent = -0.20 [reported]: residual contact-arc exponent on
+//     top of F/(2Z) ~ F^1.0 in PickRelease::SlipPole so tau_slip ~ F^-1.20
+//     (Chadefaux et al., JASA 131 (2012) 844, Sec. III.B.1: v_rel ~ D^1.2).
+//   tsumeKineticShare = 0.14 [estimate]: kinetic-to-potential energy share of
+//     the moving tsume edge pulse at full velocity (v = 1.0), scaling as v^1.6.
+//   fingerHardestSlipMm = 0.2, fingerSoftestSlipMm = 0.8 [reported]/[sibling]:
+//     ten harpists' musical finger-pad slip range 0.2-0.8 mm (Chadefaux, Le
+//     Carrou and Fabre, JASA 133 (2013) 2444, Table V; AculyreEngine.cpp).
+//   fingerBaseSlipTime = 0.053e-3 s [reported]/[sibling]: 0.04 mm lab slip at
+//     1.5 m/s accelerating evenly, converted from linear-ramp 3 dB bandwidth
+//     0.443/T to exponential tau via 1/(2 pi * 0.443) (AculyreEngine.cpp).
+constexpr double tsumeEdgeRadius = 5.8e-5;
+constexpr double tsumeCornerEdgeRadius = 3.0e-5;
+constexpr double tsumeForceSlipExponent = -0.20;
+constexpr double tsumeKineticShare = 0.14;
+constexpr double fingerHardestSlipMm = 0.2;
+constexpr double fingerSoftestSlipMm = 0.8;
+constexpr double fingerBaseSlipTime = 0.053e-3;
+constexpr double linearToExpBandwidth = 2.0 * pi * 0.443;
+
+// Mechanism E longitudinal twisted-silk scrape & ji axial phantom constants:
+//   silkTwistPitch = 0.00040 m (0.40 mm) [estimate]: surface komayori sub-ply
+//     ridge spacing of traditional 4-ply twisted silk koto-ito (1.225 mm gauge
+//     at 20 deg helix angle, Ando 1989 [reported]), exciting ~1.12 kHz ridge
+//     drive at 0.45 m/s suri-zume speed via StringRub.
+//   ivorySilkFriction = 0.32 [estimate]: kinetic sliding friction coefficient
+//     of ivory tsume along twisted silk under normal downward finger pressure.
+//   suriRubRidgeShare = 0.75, suriRubTextureShare = 0.85 [estimate]: relative
+//     sub-ply ridge and micro-texture weights in StringRub axial scrape drive.
+//   jiNotchAxialTransmit = 0.42 [estimate]: fraction of axial tension wave
+//     transmitted across the smooth ivory ji V-notch between speaking and rest
+//     stretches (exciting both stretches' longitudinal ~1.1/2.2/4.4 kHz series).
+//   ryukakuSaddleElevation = 0.012 m [estimate]: ryukaku saddle height above the
+//     top arch, leaving dz = bridgeHeight - 0.012 = 0.048 m speaking drop.
+//   jiPitchMomentCoupling = 1.25 [estimate]: equivalent vertical modal force
+//     coupling k_plate * h_ji (6.0 cm tall free-standing ji pitching fore-aft
+//     into 15.4 mm paulownia flexural waves k_plate ~ 21-23 m^-1 at 1.5-2.5 kHz).
+//   jiObliqueLateralSkew = 0.62 [estimate]: lateral rocking moment coupling of
+//     axial tension differential across the oblique Hirajoshi ji bridge line.
+//   suriNormalLoadShare = 4.60, chirashiNormalLoadShare = 1.60 [estimate]:
+//     firm two-finger downward normal contact & stick-slip drive on the 216 N
+//     strings during longitudinal suri-zume and brisk diagonal chirashi-zume scrapes.
+//   axialDispCapacity = 4096 [spec]: power-of-two transverse displacement history
+//     capacity per string for AxialStretch::SlopeIntegral (covers lowest pitch
+//     D3 bent -13 semitones up to 192 kHz: 192000 / 69.3 = 2770 < 4092).
+//   axialPhantomDecayRate = 9.0 s^-1 [estimate]: attack-shimmer round-trip
+//     envelope rate (~0.77 s T60 on displacement, ~0.38 s on quadratic stretch)
+//     of the feedforward transverse displacement shadow driving AxialStretch
+//     phantom partials during the first ~400 ms after a hard tsume pluck.
+//   axialSilkSaddleLoss = 0.0085 [estimate]: longitudinal reflection/transmission
+//     loss angle across the ivory ji V-notch and ryukaku/unkaku end-pillows for
+//     Z_axial = 3.38 kg/s twisted silk (Q ~ 90, T60 ~ 0.22 s at 1.1-2.5 kHz).
+constexpr double silkTwistPitch = 0.00040;
+constexpr double ivorySilkFriction = 0.32;
+constexpr double suriRubRidgeShare = 0.75;
+constexpr double suriRubTextureShare = 0.85;
+constexpr double jiNotchAxialTransmit = 0.42;
+constexpr double ryukakuSaddleElevation = 0.012;
+constexpr double jiPitchMomentCoupling = 1.25;
+constexpr double jiObliqueLateralSkew = 0.62;
+constexpr double suriNormalLoadShare = 4.60;
+constexpr double chirashiNormalLoadShare = 1.60;
+constexpr int axialDispCapacity = 4096;
+constexpr double axialPhantomDecayRate = 9.0;
+constexpr double axialSilkSaddleLoss = 0.0085;
 
 // Loss at a stretch's fixed end (the ryukaku, or the unkaku for the rest
 // stretch), per round trip. Authored: no measurement separates it, and it
@@ -1725,6 +1836,11 @@ struct BodyWork
     // other's, and each wall mode's outward motion across the top.
     std::array<std::array<double, maxWallOrder + 1>, maxWallOrder + 1> archAlong {};
     std::array<std::array<double, archSamples>, maxWallModes> archOut {};
+    // Mechanism C wakari transverse ribs (3 Gauss-Legendre points per top facet).
+    std::array<std::array<double, maxWallOrder + 1>, maxWallOrder + 1> wakariBendAlong {};
+    std::array<std::array<double, maxWallOrder + 1>, maxWallOrder + 1> wakariTorsionAlong {};
+    std::array<std::array<double, 3 * stripTop>, maxWallModes> wakariSlope {};
+    std::array<std::array<double, 3 * stripTop>, maxWallModes> wakariCurvature {};
     std::array<double, gridPoints> area {}, displacement {};
     // At each microphone, then at each from the patch's image in the floor.
     std::array<std::array<double, gridPoints>, 4> distance {}, directivity {};
@@ -2102,8 +2218,9 @@ constexpr double bridgeQ = 30.0;
 // string's ji, the top of the ji: heave at the string's index, rock across
 // the top at maxStrings + index.
 int designBody(const InstrumentSpec& instrument, int stringCount, double fs, BodyWork& work,
-               std::array<Mode, maxModes>& modes) noexcept
+               std::array<Mode, maxModes>& modes, const PhysicalRealism& realism) noexcept
 {
+    const auto& activeStrikes = realism.allEnabled() ? strikeKeys : baselineStrikeKeys;
     const BodySpec& body = instrument.body;
     const double length = body.length;
     const double frequencyLimit = std::min(20000.0, 0.45 * fs);
@@ -2250,6 +2367,183 @@ int designBody(const InstrumentSpec& instrument, int stringCount, double fs, Bod
             }
     }
 
+    // Mechanism C (part 1): 4 discrete internal paulownia wakari transverse
+    // ribs at Coaldrake's CT-scanned stations (0.44, 0.80, 1.17, 1.54 m).
+    // Grain runs across the top (E_L = 5.6 GPa, G_LT = 0.37 GPa [reported]),
+    // feathered parabolically h(y) = h0 (1 - (y / halfSpan)^2) to zero at the
+    // side walls so >75% of the cavity stays open and corner hinges are free.
+    // Non-uniform transverse flexure (w'' - mean(w'')) plus Saint-Venant
+    // longitudinal torsion stiffens antisymmetric S-rocking and multi-lobe local
+    // top compliance under the ji feet (G4-A5) without clamping D4's 299 Hz
+    // symmetric breathing mode. Zero extra modes.
+    if (realism.wakariAndFloorLoading)
+    {
+        constexpr std::array<double, 3> gaussT {
+            0.5 - 0.3872983346207417, 0.5, 0.5 + 0.3872983346207417
+        };
+        constexpr std::array<double, 3> gaussW {
+            5.0 / 18.0, 8.0 / 18.0, 5.0 / 18.0
+        };
+        constexpr int ribSamples = 3 * stripTop;
+        std::array<double, ribSamples> eiWeight {}, gjWeight {}, normYSq {};
+        double wSum0 = 0.0, wSum2 = 0.0, wSum4 = 0.0;
+        for (int f = 0; f < stripTop; ++f)
+        {
+            const int e = firstTopNode + f;
+            const int i = e, j = (e + 1) % stripNodes;
+            const double yi = strip.y[static_cast<std::size_t>(i)];
+            const double dy = strip.y[static_cast<std::size_t>(j)] - yi;
+            const double dz = strip.z[static_cast<std::size_t>(j)] - strip.z[static_cast<std::size_t>(i)];
+            const double b = dspMath::Sqrt(dy * dy + dz * dz);
+            for (int q = 0; q < 3; ++q)
+            {
+                const auto idx = static_cast<std::size_t>(3 * f + q);
+                const double y = yi + gaussT[static_cast<std::size_t>(q)] * dy;
+                const double normY = std::clamp(y / strip.halfSpan, -1.0, 1.0);
+                const double u2 = normY * normY;
+                normYSq[idx] = u2;
+                const double hRib = wakariCrownHeight * std::max(0.0, 1.0 - u2);
+                const double ds = b * gaussW[static_cast<std::size_t>(q)];
+                // Centroidal transverse bending EI_rib(y) * ds.
+                const double eiw = (body.wood.eL * wakariWidth * hRib * hRib * hRib / 12.0) * ds;
+                eiWeight[idx] = eiw;
+                wSum0 += eiw;
+                wSum2 += eiw * u2;
+                wSum4 += eiw * u2 * u2;
+                // Saint-Venant rectangular torsion GJ_rib(y) * wakariWidth * ds.
+                const double aMax = std::max(wakariWidth, hRib);
+                const double aMin = std::min(wakariWidth, hRib);
+                const double jTorsion = aMax > 0.0
+                    ? (1.0 / 3.0) * aMax * aMin * aMin * aMin * std::max(0.1, 1.0 - 0.63 * (aMin / aMax))
+                    : 0.0;
+                gjWeight[idx] = body.wood.gLT * jTorsion * wakariWidth * ds;
+            }
+        }
+        // Project symmetric 1-lobe arch breathing curvature {1, (y/halfSpan)^2}
+        // out of wakari flexure: an un-tied internal arch rib translates with
+        // the m = 1 symmetric shell breathing mode (keeping D4's 299 Hz mode
+        // intact) while resisting 100% of antisymmetric ji-foot S-rocking
+        // (odd in y, orthogonal to 1 and y^2) and >=3-lobe local top flexure.
+        const double invW0 = wSum0 > 0.0 ? 1.0 / wSum0 : 0.0;
+        const double u2Mean = wSum2 * invW0;
+        const double u2Var = std::max(1.0e-18, wSum4 - wSum2 * u2Mean);
+        for (int k = 0; k < walls.count; ++k)
+        {
+            const auto kk = static_cast<std::size_t>(k);
+            const auto& shape = walls.shape[kk];
+            // Unscale lumped run modes (wallModes' keep() scaled shape by sqrt(N)
+            // for bridge drive while keeping unit modal mass on at(wallBase+k)).
+            const double unscale = walls.radiationScale[kk];
+            double proj0 = 0.0, proj2 = 0.0;
+            for (int f = 0; f < stripTop; ++f)
+            {
+                const int e = firstTopNode + f;
+                const int i = e, j = (e + 1) % stripNodes;
+                const double dy = strip.y[static_cast<std::size_t>(j)] - strip.y[static_cast<std::size_t>(i)];
+                const double dz = strip.z[static_cast<std::size_t>(j)] - strip.z[static_cast<std::size_t>(i)];
+                const double b = dspMath::Sqrt(dy * dy + dz * dz), c = dy / b, sn = dz / b;
+                const double w1 = unscale * (sn * shape[static_cast<std::size_t>(3 * i)] - c * shape[static_cast<std::size_t>(3 * i + 1)]);
+                const double w2 = unscale * (sn * shape[static_cast<std::size_t>(3 * j)] - c * shape[static_cast<std::size_t>(3 * j + 1)]);
+                const double r1 = -unscale * shape[static_cast<std::size_t>(3 * i + 2)];
+                const double r2 = -unscale * shape[static_cast<std::size_t>(3 * j + 2)];
+                for (int q = 0; q < 3; ++q)
+                {
+                    const auto idx = static_cast<std::size_t>(3 * f + q);
+                    const double t = gaussT[static_cast<std::size_t>(q)];
+                    const double dwDs = (6.0 * t * (t - 1.0) * (w1 - w2)
+                                         + b * (1.0 - 4.0 * t + 3.0 * t * t) * r1
+                                         + b * (3.0 * t * t - 2.0 * t) * r2) / b;
+                    const double d2wDs2 = ((12.0 * t - 6.0) * (w1 - w2)
+                                           + b * (6.0 * t - 4.0) * r1
+                                           + b * (6.0 * t - 2.0) * r2) / (b * b);
+                    work.wakariSlope[kk][idx] = dwDs;
+                    work.wakariCurvature[kk][idx] = d2wDs2;
+                    proj0 += eiWeight[idx] * d2wDs2;
+                    proj2 += eiWeight[idx] * (normYSq[idx] - u2Mean) * d2wDs2;
+                }
+            }
+            const double c0 = proj0 * invW0;
+            const double c2 = proj2 / u2Var;
+            for (std::size_t idx = 0; idx < static_cast<std::size_t>(ribSamples); ++idx)
+                work.wakariCurvature[kk][idx] -= c0 + c2 * (normYSq[idx] - u2Mean);
+        }
+        std::array<bool, maxWallOrder + 1> used {};
+        for (int k = 0; k < walls.count; ++k)
+            used[static_cast<std::size_t>(walls.order[static_cast<std::size_t>(k)])] = true;
+        for (auto& row : work.wakariBendAlong)
+            row.fill(0.0);
+        for (auto& row : work.wakariTorsionAlong)
+            row.fill(0.0);
+        for (double xr : wakariPositions)
+        {
+            const double u = (xr - body.cavityStart) / cavity;
+            if (!(u > 0.0 && u < 1.0))
+                continue;
+            for (int a = 1; a <= maxWallOrder; ++a)
+            {
+                if (!used[static_cast<std::size_t>(a)])
+                    continue;
+                double sinA = 0.0, cosA = 0.0;
+                dspMath::SinCos(a * pi * u, sinA, cosA);
+                const double ka = (a * pi / cavity) * cosA;
+                for (int b = a; b <= maxWallOrder; ++b)
+                {
+                    if (!used[static_cast<std::size_t>(b)])
+                        continue;
+                    double sinB = 0.0, cosB = 0.0;
+                    dspMath::SinCos(b * pi * u, sinB, cosB);
+                    const double kb = (b * pi / cavity) * cosB;
+                    work.wakariBendAlong[static_cast<std::size_t>(a)][static_cast<std::size_t>(b)] += sinA * sinB;
+                    if (a >= 2 && b >= 2)
+                        work.wakariTorsionAlong[static_cast<std::size_t>(a)][static_cast<std::size_t>(b)] += ka * kb;
+                }
+            }
+        }
+        // Timoshenko transverse shear reduction 1 / (1 + Phi_k) per wall mode
+        // (matching bendingModes' 5/6 G A shear law): orthotropic paulownia has
+        // E_L / G_LT = 15.1 [reported], so 500-1500 Hz ji-rocking modes bend
+        // stiffly while ~19-20 kHz short-wavelength ripples shear instead of
+        // crossing the 20 kHz ceiling (preserving all 244 coupled body modes).
+        std::array<double, maxWallModes> shearFactor {};
+        const double shearLengthSq = (6.0 / 5.0) * (body.wood.eL / std::max(1.0e6, body.wood.gLT))
+                                   * (0.67 * wakariCrownHeight) * (0.67 * wakariCrownHeight);
+        for (int k = 0; k < walls.count; ++k)
+        {
+            const auto kk = static_cast<std::size_t>(k);
+            double curvEnergy = 0.0, slopeEnergy = 0.0;
+            for (std::size_t idx = 0; idx < static_cast<std::size_t>(ribSamples); ++idx)
+            {
+                curvEnergy += eiWeight[idx] * work.wakariCurvature[kk][idx] * work.wakariCurvature[kk][idx];
+                slopeEnergy += eiWeight[idx] * work.wakariSlope[kk][idx] * work.wakariSlope[kk][idx];
+            }
+            const double kySq = slopeEnergy > 1.0e-18 ? (curvEnergy / slopeEnergy) : 0.0;
+            shearFactor[kk] = 1.0 / dspMath::Sqrt(1.0 + shearLengthSq * kySq);
+        }
+        for (int k = 0; k < walls.count; ++k)
+            for (int l = k; l < walls.count; ++l)
+            {
+                const auto kk = static_cast<std::size_t>(k);
+                const auto ll = static_cast<std::size_t>(l);
+                const int a = std::min(walls.order[kk], walls.order[ll]);
+                const int b = std::max(walls.order[kk], walls.order[ll]);
+                const double bendAlong = work.wakariBendAlong[static_cast<std::size_t>(a)][static_cast<std::size_t>(b)];
+                const double torsAlong = work.wakariTorsionAlong[static_cast<std::size_t>(a)][static_cast<std::size_t>(b)];
+                if (bendAlong == 0.0 && torsAlong == 0.0)
+                    continue;
+                double bendAcross = 0.0, torsAcross = 0.0;
+                for (std::size_t idx = 0; idx < static_cast<std::size_t>(ribSamples); ++idx)
+                {
+                    bendAcross += eiWeight[idx] * work.wakariCurvature[kk][idx] * work.wakariCurvature[ll][idx];
+                    torsAcross += gjWeight[idx] * work.wakariSlope[kk][idx] * work.wakariSlope[ll][idx];
+                }
+                const double timoshenko = shearFactor[kk] * shearFactor[ll];
+                const double deltaK = timoshenko * (bendAlong * bendAcross + torsAlong * torsAcross);
+                at(wallBase + k, wallBase + l) += deltaK;
+                if (l != k)
+                    at(wallBase + l, wallBase + k) += deltaK;
+            }
+    }
+
     // The air: a chain of segments along the cavity, each a compliance
     // rho c^2 / V, the air between neighbours a mass rho dx / S, closed at
     // both ends; each hole a plug of air rho l / S, l the back's thickness
@@ -2269,11 +2563,50 @@ int designBody(const InstrumentSpec& instrument, int stringCount, double fs, Bod
         const double face = sectionAt(body, body.cavityStart + (i + 1) * segment, true).cavity;
         mass[static_cast<std::size_t>(columnBase + i)] = airDensity * segment / face;
     }
-    for (int h = 0; h < holeCount; ++h)
+    std::array<double, holeCount> holeFloorShare {};
+    std::array<double, holeCount> holeBaffleArea {};
+    if (realism.wakariAndFloorLoading)
     {
-        const SoundHole& hole = body.holes[static_cast<std::size_t>(h)];
-        mass[static_cast<std::size_t>(holeBase + h)] = airDensity * (body.backThickness + 1.7 * hole.radius)
-                                                     / (pi * hole.radius * hole.radius);
+        // Mechanism C (part 2): Floor-clearance radial air-mass loading and
+        // back-board squeeze-film cavity coupling across the 8 cm -> 1 cm
+        // tatami floor wedge [reported]. Exterior radial slot inertance between
+        // the flat back-board strip (half-width b_h, conformal radius 4 b_h / pi)
+        // and the floor g_h below is evaluated by the 3D Neumann image series.
+        // In addition, vertical box motion squeezing the annular back-board
+        // baffle pi (b_h^2 - a_h^2) against the floor gap divides by inertance
+        // ratio deltaM_h / (M_free,h + deltaM_h) into cavity air compression,
+        // reinforcing low D3-A3 fundamentals while hybridizing 94 Hz air damping.
+        for (int h = 0; h < holeCount; ++h)
+        {
+            const SoundHole& hole = body.holes[static_cast<std::size_t>(h)];
+            const double a = hole.radius;
+            const double mFree = airDensity * (body.backThickness + 1.7 * a) / (pi * a * a);
+            const double xh = std::clamp(hole.position, 0.0, length);
+            const double gap = std::max(0.004, body.headClearance
+                + (body.tailClearance - body.headClearance) * (xh / length));
+            const double halfWidth = std::max(a * 1.05, 0.5 * sectionAt(body, xh, true).width);
+            const double conformalRadius = (4.0 / pi) * halfWidth;
+            double imageSum = 0.0;
+            for (int img = 1; img <= 12; ++img)
+            {
+                const double zImg = 2.0 * static_cast<double>(img) * gap;
+                imageSum += 1.0 / dspMath::Hypot(zImg, a) - 1.0 / dspMath::Hypot(zImg, conformalRadius);
+            }
+            const double deltaExterior = tatamiFloorInertanceShare * (airDensity / pi) * std::max(0.0, imageSum);
+            const double mTotal = mFree + deltaExterior;
+            mass[static_cast<std::size_t>(holeBase + h)] = mTotal;
+            holeFloorShare[static_cast<std::size_t>(h)] = mTotal > 0.0 ? (deltaExterior / mTotal) : 0.0;
+            holeBaffleArea[static_cast<std::size_t>(h)] = pi * std::max(0.0, halfWidth * halfWidth - a * a);
+        }
+    }
+    else
+    {
+        for (int h = 0; h < holeCount; ++h)
+        {
+            const SoundHole& hole = body.holes[static_cast<std::size_t>(h)];
+            mass[static_cast<std::size_t>(holeBase + h)] = airDensity * (body.backThickness + 1.7 * hole.radius)
+                                                         / (pi * hole.radius * hole.radius);
+        }
     }
     for (auto& row : work.compression)
         std::fill(row.begin(), row.begin() + n, 0.0);
@@ -2284,9 +2617,17 @@ int designBody(const InstrumentSpec& instrument, int stringCount, double fs, Bod
     }
     for (int h = 0; h < holeCount; ++h)
     {
-        const int i = std::clamp(static_cast<int>((body.holes[static_cast<std::size_t>(h)].position - body.cavityStart)
-                                                  / segment), 0, airSegments - 1);
+        const double xh = body.holes[static_cast<std::size_t>(h)].position;
+        const int i = std::clamp(static_cast<int>((xh - body.cavityStart) / segment), 0, airSegments - 1);
         work.compression[static_cast<std::size_t>(i)][static_cast<std::size_t>(holeBase + h)] -= 1.0;
+        if (realism.wakariAndFloorLoading)
+        {
+            const double floorPump = holeFloorShare[static_cast<std::size_t>(h)]
+                                   * holeBaffleArea[static_cast<std::size_t>(h)];
+            for (int j = 0; j < work.vertical.count; ++j)
+                work.compression[static_cast<std::size_t>(i)][static_cast<std::size_t>(j)]
+                    -= floorPump * beamAt(work.vertical, j, std::clamp(xh, 0.0, length), length);
+        }
     }
     // A wall mode's volume over each segment, moving out of the box taking
     // air from it.
@@ -2300,7 +2641,8 @@ int designBody(const InstrumentSpec& instrument, int stringCount, double fs, Bod
         for (int i = 0; i < airSegments; ++i)
             work.compression[static_cast<std::size_t>(i)][static_cast<std::size_t>(wallBase + j)]
                 -= wallVolume(j, i * segment, (i + 1) * segment);
-    for (int p = wallBase; p < heaveBase; ++p)
+    const int firstCompressed = realism.wakariAndFloorLoading ? 0 : wallBase;
+    for (int p = firstCompressed; p < heaveBase; ++p)
         for (int q = p; q < heaveBase; ++q)
         {
             double sum = 0.0;
@@ -2344,12 +2686,37 @@ int designBody(const InstrumentSpec& instrument, int stringCount, double fs, Bod
             rock[static_cast<std::size_t>(twistBase + j)] = -twist * lever;
         }
         const double feet = 0.5 * body.bridgeFeet;
+        double footTiltCompliance = 1.0;
+        if (realism.wakariAndFloorLoading)
+        {
+            // Orthotropic ribbed-shell differential ji-foot tilt restraint from
+            // the 4 internal wakari cross-struts (E_L = 5.6 GPa along y across
+            // the top's E_T = 0.26 GPa [reported]). Antisymmetric foot torque
+            // decays along the longitudinal grain over Lambda_x = (E_L / E_T)^(1/4)
+            // * (2 * halfSpan / pi), stiffening differential foot punch-in
+            // (up[1] - up[2]) / bridgeFeet without clamping symmetric heave.
+            const double aniso = dspMath::Sqrt(dspMath::Sqrt(
+                std::max(1.0, body.wood.eL / std::max(1.0e6, body.wood.eT))));
+            const double lambdaX = std::max(0.05, aniso * (2.0 * strip.halfSpan / pi));
+            const double dTopY = std::max(1.0, body.wood.eT * body.topThickness
+                * body.topThickness * body.topThickness / 12.0);
+            const double hMean = (2.0 / 3.0) * wakariCrownHeight;
+            const double steinerLever = 0.45 * 0.5 * (body.topThickness + hMean);
+            const double eiRibComposite = body.wood.eL * wakariWidth * hMean
+                * (hMean * hMean / 12.0 + steinerLever * steinerLever);
+            const double perRibStiff = eiRibComposite / (2.0 * lambdaX * dTopY);
+            double ribSupport = 0.0;
+            for (double xr : wakariPositions)
+                ribSupport += perRibStiff * dspMath::Exp(-dspMath::Abs(x - xr) / lambdaX);
+            footTiltCompliance = 1.0 / (1.0 + ribSupport);
+        }
         for (int j = 0; j < walls.count; ++j)
         {
-            const double along = wallAlongAt(walls.order[static_cast<std::size_t>(j)], x);
+            const auto uj = static_cast<std::size_t>(j);
+            const double along = wallAlongAt(walls.order[uj], x);
             if (along == 0.0)
                 continue;
-            const auto& shape = walls.shape[static_cast<std::size_t>(j)];
+            const auto& shape = walls.shape[uj];
             double across[3], up[3], out;
             const double place[3] { y, y + feet, y - feet };
             for (int f = 0; f < 3; ++f)
@@ -2359,8 +2726,10 @@ int designBody(const InstrumentSpec& instrument, int stringCount, double fs, Bod
                 topFacet(strip, place[f], e, t);
                 wallDisplacement(strip, shape, e, t, across[f], up[f], out);
             }
+            const double tiltScale = (walls.frequency[uj] < wallAllHz) ? footTiltCompliance : 1.0;
             heave[static_cast<std::size_t>(wallBase + j)] = along * 0.5 * (up[1] + up[2]);
-            rock[static_cast<std::size_t>(wallBase + j)] = along * (across[0] - body.bridgeHeight * (up[1] - up[2]) / body.bridgeFeet);
+            rock[static_cast<std::size_t>(wallBase + j)] = along
+                * (across[0] - tiltScale * body.bridgeHeight * (up[1] - up[2]) / body.bridgeFeet);
         }
         mass[static_cast<std::size_t>(heaveBase + index)] = heaveMass;
         mass[static_cast<std::size_t>(rockBase + index)] = rockMass;
@@ -2645,12 +3014,12 @@ int designBody(const InstrumentSpec& instrument, int stringCount, double fs, Bod
         // cell) — 5 stations x 3/5/4 cells for the palm (~7.6 x 7.5-10 cm),
         // 3 stations x 2/3/2 cells for the knuckle (~4.5 x 4.5-5 cm), and one
         // cell (~1.5 x 1.5-2.5 cm) for a hard rap.
-        for (std::size_t key = 0; key < strikeKeys.size(); ++key)
+        for (std::size_t key = 0; key < activeStrikes.size(); ++key)
         {
-            const int hand = strikeKeys[key].hand;
+            const int hand = activeStrikes[key].hand;
             const int patchReach = hand == 0 ? 2 : hand == 1 ? 1 : 0;
-            const StrikeSurface surface = strikeKeys[key].surface;
-            const int centre = std::clamp(static_cast<int>(strikeKeys[key].along * gridAlong), patchReach,
+            const StrikeSurface surface = activeStrikes[key].surface;
+            const int centre = std::clamp(static_cast<int>(activeStrikes[key].along * gridAlong), patchReach,
                                           gridAlong - 1 - patchReach);
             double sum = 0.0;
             int cells = 0;
@@ -2813,6 +3182,30 @@ struct AcukotoEngine::State
         // with the ji's motion or is plucked by leftStroke, and the left
         // hand pressing there for oshide stops it.
         LoopPair rest {};
+        // Mechanism D: single-pass causal bridge unloading transient per plane
+        // on bare-finger pizzicato releases (ContinuousPluckRelease.h).
+        std::array<double, 2> unloading {};
+        std::array<double, 2> unloadingDecay {};
+        std::array<int, 2> unloadingLeft {};
+        // Mechanism E: strictly passive feedforward axial excitation & phantom state.
+        double axialLastStretch { 0.0 };
+        double axialSinSpeak { 0.0 };
+        double axialSinRest { 0.0 };
+        float axialBaseDecay { 0.99f };
+        float axialHandDamping { 1.0f };
+        float axialSampleDamping { 1.0f };
+        float axialRestSampleDamping { 1.0f };
+        float axialDispPeak { 0.0f };
+        int axialDispWrite { 0 };
+        int axialValidAge { 0 };
+        int axialQuietSamples { 0 };
+        bool axialSpeakingWaves { false };
+        bool axialRestWaves { false };
+        bool axialActive { false };
+        bool axialStretchActive { false };
+        bool axialRereference { true };
+        float axialScrapeSpeak { 0.0f };
+        float axialScrapeRest { 0.0f };
 
         void clearSquares(std::array<float, delayCapacity>& squares) noexcept
         {
@@ -2849,6 +3242,12 @@ struct AcukotoEngine::State
         LoopCold restCold {};
         PitchDesign pitch {};
         std::array<LoopDesign, 2> left {};
+        // Mechanism E cold longitudinal rings & transverse slope-integral history.
+        std::array<float, axialDispCapacity> axialDisp {};
+        protocodus::dsp::filters::AxialWave axialSpeaking {};
+        protocodus::dsp::filters::AxialWave axialRest {};
+        protocodus::dsp::filters::AxialStretch axialStretch {};
+        protocodus::dsp::filters::AxialCellTable<128> axialCells {};
     };
 
     static void setLoopsRatio(StringVoice& voice, StringRings& rings, double ratio, bool force = false) noexcept
@@ -2940,6 +3339,7 @@ struct AcukotoEngine::State
         bool twoWay { false };
         double force { 0.0 };  // N rms at the envelope's peak
         protocodus::dsp::filters::Biquad filter {};
+        protocodus::dsp::oscillators::StringRub rub {};
         float pluckAtEnd { 0.0f };  // a velocity, or 0
     };
 
@@ -2979,6 +3379,14 @@ struct AcukotoEngine::State
     double outputGain { 1.0 };
     double outputSmoothing { 0.0 };
     double bendSmoothing { 0.0 };
+    // Mechanism F: studio ORTF Schoeps MK 4 capsules, relative proximity
+    // shelves, and near-field parallax/diffraction filters.
+    std::array<double, 2> micInvAxis { 1.0, 1.0 };
+    std::array<protocodus::dsp::microphones::Microphone, 2> mic {};
+    std::array<protocodus::dsp::microphones::ProximityMotion, 2> proximity {};
+    protocodus::dsp::spatial::NearField nearField {};
+    std::array<protocodus::dsp::spatial::NearFieldCue, 2> nearFieldCue {};
+    std::array<protocodus::dsp::spatial::NearField::Filter, 2> nearFieldFilter {};
     // PlayingControls as the signal path uses them. The hands' damping as
     // decay rates (1/s, they add); the output gains glide to their targets
     // over about 10 ms (per sample), the bend at the control rate.
@@ -3049,6 +3457,7 @@ struct AcukotoEngine::State
     std::array<Mode, maxModes> modes {};
     BodyWork work {};
     std::array<double, delayCapacity> pluckWave {};
+    std::array<double, delayCapacity> pluckScratch {};
 #if defined(ACUKOTO_ENERGY_DIAGNOSTICS)
     JunctionEnergyReport junctionEnergy {};
 #endif
@@ -3063,6 +3472,19 @@ AcukotoEngine::~AcukotoEngine() = default;
 void AcukotoEngine::prepare(double sampleRate)
 {
     prepare(sampleRate, nullptr);
+}
+
+void AcukotoEngine::setPhysicalRealism(const PhysicalRealism& realism)
+{
+    if (realism == realism_)
+        return;
+    realism_ = realism;
+    if (stringCount_ > 0)
+    {
+        const PlayingControls saved = controls_;
+        setInstrument(state_->instrument);
+        setControls(saved);
+    }
 }
 
 void AcukotoEngine::prepare(double sampleRate, const AcukotoEngine* prepared)
@@ -3101,7 +3523,7 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
         s.work.wallsLimit = from.wallsLimit;
         s.work.wallsDesigned = true;
     }
-    s.modeCount = designBody(instrument, stringCount_, fs, s.work, s.modes);
+    s.modeCount = designBody(instrument, stringCount_, fs, s.work, s.modes, realism_);
     for (int index = 0; index < s.modeCount; ++index)
     {
         Mode& mode = s.modes[static_cast<std::size_t>(index)];
@@ -3115,6 +3537,62 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
     }
     s.radiationScale = airDensity / (4.0 * pi * pairDistance) * 2.0 * fs;
     s.phase.design(fs);
+
+    // ---- Mechanism F: Studio ORTF Schoeps MK 4 pair + proximity + near-field
+    s.nearField.Prepare(fs);
+    {
+        const double middleX = 0.5 * body.length;
+        const double middleZ = body.middleDepth;
+        const double srcX = jiCentroidShare * body.length;
+        const double srcY = 0.0;
+        const double srcZ = middleZ;
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            const auto uch = static_cast<std::size_t>(ch);
+            const double side = ch == 0 ? -1.0 : 1.0;
+            const double turn = -side * pairAngle;
+            const std::array<double, 3> aim {
+                -dspMath::Cos(pairElevation) * dspMath::Sin(turn),
+                 dspMath::Cos(pairElevation) * dspMath::Cos(turn),
+                -dspMath::Sin(pairElevation)
+            };
+            const auto poseGeometry = [&] (double centerX, double standDist, double& outR, double& outCos) noexcept
+            {
+                const double mx = centerX + 0.5 * side * pairSpacing;
+                const double my = -standDist * dspMath::Cos(pairElevation);
+                const double mz = middleZ + standDist * dspMath::Sin(pairElevation);
+                const double dx = srcX - mx, dy = srcY - my, dz = srcZ - mz;
+                outR = std::max(0.05, dspMath::Sqrt(dx * dx + dy * dy + dz * dz));
+                outCos = std::clamp((dx * aim[0] + dy * aim[1] + dz * aim[2]) / outR, -0.95, 1.0);
+            };
+            double refR = pairDistance, refCos = 1.0;
+            double curR = studioPairDistance, curCos = 1.0;
+            const double studioCenterX = srcX + 0.05 * body.length;
+            poseGeometry(middleX, pairDistance, refR, refCos);
+            poseGeometry(studioCenterX, studioPairDistance, curR, curCos);
+
+            s.mic[uch].Prepare(protocodus::dsp::microphones::kSchoepsMk4, fs);
+            // Relative proximity from 1.2 m -> 0.36 m is handled by ProximityMotion
+            // so capsule near-field integration is not double-counted.
+            s.mic[uch].SetNearField(0.0, soundSpeed);
+            s.mic[uch].SetAngle(curCos);
+            const double axis = std::max(0.1, protocodus::dsp::microphones::Microphone::Pattern(
+                protocodus::dsp::microphones::kSchoepsMk4.gradient, curCos));
+            s.micInvAxis[uch] = 1.0 / axis;
+            s.mic[uch].SetInputScale(s.micInvAxis[uch]);
+
+            s.proximity[uch].Prepare(fs, soundSpeed);
+            s.proximity[uch].Configure(curR, curCos, refR, refCos,
+                                       protocodus::dsp::microphones::kSchoepsMk4.gradient);
+
+            // Lateral ear/pair incidence relative to the ORTF stereo axis (+x = right).
+            const double mx = studioCenterX + 0.5 * side * pairSpacing;
+            const double lateralCos = std::clamp(((srcX - mx) / curR) * side, -1.0, 1.0);
+            const double incidence = dspMath::Acos(lateralCos);
+            s.nearFieldCue[uch] = s.nearField.Design(curR, incidence, 1.0);
+            s.nearFieldFilter[uch].Reset();
+        }
+    }
 
     // ---- The strings ----------------------------------------------------
     const StringMaterial& material = instrument.material;
@@ -3254,6 +3732,26 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
         designPitch(rings.pitch, spec.length, true);
         voice.leftLength = std::max(0.05, body.stringSpan - spec.length);
         voice.leftInharmonicity = designPlanes(voice.leftLength, rings.left, true).inharmonicity;
+        {
+            const double stretchModulus = material.axialModulus > 0.0 ? material.axialModulus : modulus;
+            const double axialRigidity = stretchModulus * area;
+            const double axialSpeed = voice.linearMass > 0.0 ? dspMath::Sqrt(axialRigidity / voice.linearMass) : 0.0;
+            const double restLongFundamental = axialSpeed / (2.0 * voice.leftLength);
+            voice.axialRestWaves = (2.0 * restLongFundamental < 0.90 * fs);
+            const double restAxialLoss = constantLoss + bendingLoss
+                + 4.0 * pi * material.viscousLoss * restLongFundamental + axialSilkSaddleLoss;
+            const protocodus::dsp::filters::AxialString restAxial {
+                static_cast<float>(voice.leftLength),
+                static_cast<float>(voice.tension),
+                voice.linearMass,
+                axialRigidity,
+                1.0f,
+                static_cast<float>(restAxialLoss)
+            };
+            rings.axialRest.Design(fs, restAxial, voice.axialRestWaves);
+            const double dzRest = std::max(0.005, body.bridgeHeight);
+            voice.axialSinRest = dzRest / dspMath::Hypot(voice.leftLength, dzRest);
+        }
         // Its moved ji's keys take the first-order dispersion fit alone: the
         // sections' refinement over a bass key's hundred partials would take
         // most of the setup's time. Each sits at its key's equal-tempered
@@ -3523,6 +4021,38 @@ void AcukotoEngine::reset() noexcept
         voice.thumbRest = 0;
         voice.muted = voice.staccato = false;
         voice.dampingDirty = true;
+        voice.unloading = {};
+        voice.unloadingDecay = {};
+        voice.unloadingLeft = {};
+        voice.axialLastStretch = 0.0;
+        voice.axialDispPeak = 0.0f;
+        voice.axialHandDamping = 1.0f;
+        voice.axialSampleDamping = 1.0f;
+        voice.axialRestSampleDamping = 1.0f;
+        voice.axialDispWrite = 0;
+        voice.axialValidAge = 0;
+        voice.axialQuietSamples = 0;
+        voice.axialActive = false;
+        voice.axialStretchActive = false;
+        voice.axialRereference = true;
+        voice.axialScrapeSpeak = 0.0f;
+        voice.axialScrapeRest = 0.0f;
+        rings.axialDisp.fill(0.0f);
+        rings.axialSpeaking.writeIndex = 0;
+        rings.axialSpeaking.thiranY1 = rings.axialSpeaking.lossY1 = rings.axialSpeaking.force = 0.0f;
+        rings.axialSpeaking.bandState = {};
+        rings.axialSpeaking.ring.fill(0.0f);
+        rings.axialRest.writeIndex = 0;
+        rings.axialRest.thiranY1 = rings.axialRest.lossY1 = rings.axialRest.force = 0.0f;
+        rings.axialRest.bandState = {};
+        rings.axialRest.ring.fill(0.0f);
+    }
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        const auto uch = static_cast<std::size_t>(ch);
+        s.mic[uch].Clear();
+        s.proximity[uch].Reset();
+        s.nearFieldFilter[uch].Reset();
     }
     s.scheduledCount = 0;
     s.latched = 0;
@@ -3620,6 +4150,37 @@ void AcukotoEngine::applyPitch(int string, int extensionKey) noexcept
     voice.speaking.apply(pitch.planes[0], pitch.planes[1], rings.speaking, rings.speakingCold);
     voice.rest.apply(rings.left[0], rings.left[1], rings.rest, rings.restCold);
     voice.dampingDirty = true;
+    {
+        const StringMaterial& mat = state_->instrument.material;
+        const StringSpec& spec = state_->instrument.strings[static_cast<std::size_t>(string)];
+        const double area = 0.25 * pi * spec.diameter * spec.diameter;
+        const double stretchModulus = mat.axialModulus > 0.0 ? mat.axialModulus : mat.youngModulus;
+        const double axialRigidity = stretchModulus * area;
+        // Synthetic moved-ji MIDI extension keys above A5 keep the top string's
+        // physical bridge-to-ryukaku geometry (rings.pitch.length >= 0.21 m, matching
+        // pluck()'s measuredOn) so 1/L^2 axial stretch and bridge ramp angle never
+        // blow up on artificial 4-5 cm extension pitches.
+        const double speakLen = std::max(0.02, std::max(rings.pitch.length, voice.length));
+        const double axialSpeed = voice.linearMass > 0.0 ? dspMath::Sqrt(axialRigidity / voice.linearMass) : 0.0;
+        const double speakLongFundamental = axialSpeed / (2.0 * speakLen);
+        voice.axialSpeakingWaves = (voice.extensionKey < 0) && (2.0 * speakLongFundamental < 0.90 * sampleRate_);
+        const double speakBendingLoss = mat.youngModulus > 0.0 ? (mat.lossModulus / mat.youngModulus) : 0.0;
+        const double speakAxialLoss = mat.constantLoss + speakBendingLoss
+            + 4.0 * pi * mat.viscousLoss * speakLongFundamental + axialSilkSaddleLoss;
+        const protocodus::dsp::filters::AxialString speakAxial {
+            static_cast<float>(speakLen),
+            static_cast<float>(voice.tension),
+            voice.linearMass,
+            axialRigidity,
+            1.0f,
+            static_cast<float>(speakAxialLoss)
+        };
+        rings.axialSpeaking.Design(sampleRate_, speakAxial, voice.axialSpeakingWaves);
+        const double dzSpeak = std::max(0.005, state_->instrument.body.bridgeHeight - ryukakuSaddleElevation);
+        voice.axialSinSpeak = dzSpeak / dspMath::Hypot(speakLen, dzSpeak);
+        voice.axialBaseDecay = static_cast<float>(dspMath::Exp(-axialPhantomDecayRate / std::max(20.0, voice.frequency)));
+        voice.axialRereference = true;
+    }
 }
 
 // Every hand on the string, as one loss per round trip reached over a round
@@ -3652,6 +4213,11 @@ ACUKOTO_NOINLINE void AcukotoEngine::updateDamping(int string) noexcept
         rate += handRate(0.0);
     const double damping = rate > 0.0 ? dspMath::Exp(-rate / voice.frequency) : 1.0;
     voice.speaking.setDamping(damping, rings.speakingCold);
+    voice.axialHandDamping = static_cast<float>(damping);
+    const double speakAxialStep = voice.axialSpeakingWaves
+        ? std::max(1.0, static_cast<double>(rings.axialSpeaking.roundTrip)) : 1.0;
+    voice.axialSampleDamping = rate > 0.0
+        ? static_cast<float>(dspMath::Exp(-rate * speakAxialStep / sampleRate_)) : 1.0f;
     // A left-of-ji stroke releases onto that stretch. It must not instead
     // damp the speaking length and leave its directly excited stretch free
     // (which made Release and Staccato ineffective).
@@ -3667,6 +4233,13 @@ ACUKOTO_NOINLINE void AcukotoEngine::updateDamping(int string) noexcept
         left += s.sympathyRate;
     voice.rest.setDamping(left > 0.0 ? dspMath::Exp(-left * rings.restCold.loopDelay[0] / sampleRate_) : 1.0,
                           rings.restCold);
+    const double restAxialStep = voice.axialRestWaves
+        ? std::max(1.0, static_cast<double>(rings.axialRest.roundTrip)) : 1.0;
+    const double axialLeftRate = s.muteRate
+        + ((!voice.keyDown && !voice.sustained && voice.pluckedLeft)
+            ? (voice.staccato ? handRate(0.0) : s.releaseRate) : 0.0);
+    voice.axialRestSampleDamping = axialLeftRate > 0.0
+        ? static_cast<float>(dspMath::Exp(-axialLeftRate * restAxialStep / sampleRate_)) : 1.0f;
 }
 
 void AcukotoEngine::setControls(const PlayingControls& controls) noexcept
@@ -3970,6 +4543,8 @@ void AcukotoEngine::startScrape(bool suri, float velocity) noexcept
         scrape.filter.b0 *= norm;
         scrape.filter.b2 = -scrape.filter.b0;
         scrape.force = (suri ? suriForce : chirashiForce) * s.instrument.pluckForce * touch * dspMath::Pow(v, 1.4);
+        scrape.rub.Prepare(sampleRate_);
+        scrape.rub.Reset(0x2545F491u ^ static_cast<std::uint32_t>(string * 2654435761u + (suri ? 97u : 31u)));
         scrape.pluckAtEnd = suri ? 0.0f : velocity;
     }
 }
@@ -3994,8 +4569,32 @@ ACUKOTO_NOINLINE void AcukotoEngine::runScrapes() noexcept
         const double stroke = scrape.twoWay ? (doubled >= 1.0 ? doubled - 1.0 : doubled) : t;
         const double length = voice.length;
         const double x = std::clamp(scrape.from + (scrape.to - scrape.from) * travel, 0.0, 0.8 * length);
+        const double env = dspMath::Sin(pi * stroke);
         const double y = scrape.filter.Process(s.random.ClippedGaussian());
-        const double force = scrape.force * dspMath::Sin(pi * stroke) * y;
+        const double force = scrape.force * env * y;
+        if (realism_.axialScrapeAndPhantom)
+        {
+            // Mechanism E: Tangential friction drag of the ivory tsume crossing
+            // the 4-ply twisted silk strands under downward normal contact load
+            // excites longitudinal waves in both the speaking stretch and (across
+            // the ji V-notch) the back stretch, producing the ~1.1, 2.2, 4.4 kHz
+            // suri-zume series (Example 3.27).
+            const double strokeDuration = std::max(1.0 / sampleRate_,
+                (scrape.twoWay ? 0.5 : 1.0) * scrape.length / sampleRate_);
+            const double instantSpeed = (0.5 * pi * dspMath::Abs(scrape.to - scrape.from) / strokeDuration) * env;
+            const float rubSignal = scrape.rub.Process(
+                static_cast<float>(instantSpeed), silkTwistPitch, suriRubRidgeShare, suriRubTextureShare);
+            const double normalToTransverse = scrape.twoWay
+                ? (suriNormalLoadShare / suriForce)
+                : (chirashiNormalLoadShare / chirashiForce);
+            const double normalLoad = scrape.force * normalToTransverse;
+            const double axialDrag = ivorySilkFriction
+                * (0.30 * force + 0.70 * normalLoad * env * static_cast<double>(rubSignal));
+            voice.axialScrapeSpeak += static_cast<float>(0.5 * axialDrag);
+            voice.axialScrapeRest += static_cast<float>(0.5 * jiNotchAxialTransmit * axialDrag);
+            voice.axialActive = true;
+            voice.axialQuietSamples = 0;
+        }
         const double baseWave = force / (2.0 * voice.impedance);
         for (int plane = 0; plane < 2; ++plane)
         {
@@ -4294,7 +4893,8 @@ void AcukotoEngine::strike(int key, float velocity) noexcept
     const double v = std::clamp(static_cast<double>(velocity), 0.0, 1.0);
     State::Strike& hit = s.strike;
     hit.key = std::clamp(key, 0, strikeKeyCount - 1);
-    const double speed = strikeKeys[static_cast<std::size_t>(hit.key)].touch * handSlowest
+    const auto& activeStrikes = realism_.allEnabled() ? strikeKeys : baselineStrikeKeys;
+    const double speed = activeStrikes[static_cast<std::size_t>(hit.key)].touch * handSlowest
                          * dspMath::Pow(handFastest / handSlowest, v);
     hit.active = true;
     hit.samples = 0;
@@ -4393,6 +4993,13 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
         preload[voice.tipCoordinate()] -= 2.0 * voice.impedance * voice.speaking.last[1];
         voice.speaking.silence(rings.speaking);
         voice.clearSquares(rings.squares);
+        if (realism_.axialScrapeAndPhantom)
+        {
+            rings.axialDisp.fill(0.0f);
+            voice.axialValidAge = 0;
+            voice.axialDispPeak = 0.0f;
+            voice.axialStretchActive = false;
+        }
     }
 
     // The tsume plucks just beside the ryukaku, the far end from the ji, the
@@ -4480,7 +5087,16 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
             }
         }
         // The running energy keeps what the contact left.
-        voice.scaleSquares(rings.squares, before > 0.0 ? static_cast<float>(after / before) : 1.0f);
+        const float keptEnergy = before > 0.0 ? static_cast<float>(after / before) : 1.0f;
+        voice.scaleSquares(rings.squares, keptEnergy);
+        if (realism_.axialScrapeAndPhantom && voice.axialStretchActive)
+        {
+            const float keptAmp = fastSqrt(static_cast<double>(keptEnergy));
+            const int span = std::min(voice.axialValidAge, axialDispCapacity);
+            for (int k = 1; k <= span; ++k)
+                rings.axialDisp[static_cast<std::size_t>((voice.axialDispWrite - k) & (axialDispCapacity - 1))] *= keptAmp;
+            voice.axialDispPeak *= keptAmp;
+        }
     }
     // The player evens the scale by what is heard (StringSpec::touch), and
     // the keys between and above the strings' own notes too
@@ -4564,8 +5180,54 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
     // (estimated) is sharper.
     if (tsume && (style & cornerStroke) != 0 && (style & backStroke) == 0)
         contact = cornerContact;
-    release *= std::clamp(dspMath::Pow(v / 0.5, -1.4 * 1.2) * dspMath::Pow(touch, -1.2), 0.4, 10.0)
-             * dspMath::Exp(-1.2 * 0.14 * forceDeviation + 0.185 * deviation(3));
+    const double slipDraw = deviation(3);
+    if (realism_.physicalPluckRelease)
+    {
+        if (tsume)
+        {
+            // Mechanism D (tsume): Physical tension/impedance-governed bevel slip
+            // time constant via PickRelease::SlipPole. Outgoing kink speed F/(2Z)
+            // scales with string tension & impedance, while effective bevel arc
+            // follows Chadefaux's D^1.2 law (tsumeForceSlipExponent = -0.20).
+            const bool isRest = (style & leftStroke) != 0;
+            const double seg = isRest ? voice.leftLength : measuredOn;
+            const double pt = isRest ? std::min(leftDistance, 0.5 * seg) : position * seg;
+            const double cOpen = 2.0 * voice.length * voice.frequency;
+            const double totalDisp = force * pt * (seg - pt) / (voice.tension * seg);
+            const double baseRadius = ((style & cornerStroke) != 0 && (style & backStroke) == 0)
+                ? tsumeCornerEdgeRadius : tsumeEdgeRadius;
+            const double forceRatio = std::clamp(force / std::max(0.1, instrument.pluckForce), 0.02, 20.0);
+            const double scatter = dspMath::Exp(-0.20 * 0.14 * forceDeviation + 0.185 * slipDraw);
+            const double effRadius = baseRadius * dspMath::Pow(forceRatio, tsumeForceSlipExponent) * scatter;
+            const double slipPole = protocodus::dsp::pickups::PickRelease::SlipPole(
+                sampleRate_, static_cast<float>(cOpen), static_cast<float>(totalDisp),
+                static_cast<float>(seg - pt), static_cast<float>(seg), static_cast<float>(effRadius));
+            const double rawRelease = (slipPole > 0.0 && slipPole < 0.999999)
+                ? (-1.0 / (sampleRate_ * dspMath::Log(slipPole))) : (0.4 * release);
+            release = std::clamp(rawRelease, 0.4 * release, 10.0 * release);
+        }
+        else
+        {
+            // Mechanism D (bare-finger pizzicato): Point-contact musical finger-pad
+            // slip (0.8 mm softest -> 0.2 mm hardest, Chadefaux et al. 2013 Table V
+            // [reported]; Aculyre sibling law).
+            contact = 0.0;
+            const double baseFingerTau = fingerBaseSlipTime * (fingerHardestSlipMm / 0.04) / linearToExpBandwidth;
+            const double softRamp = v < 0.5 ? std::min(1.0, (0.5 - v) / 0.19) : 0.0;
+            const double softTouch = softRamp > 0.0
+                ? dspMath::Pow(std::min(dspMath::Pow(std::max(touch, 0.05), -1.2), 3.2), softRamp) : 1.0;
+            release = baseFingerTau
+                    * std::clamp(dspMath::Pow(v / 0.5, -1.4 * 1.2), 0.4, 10.0)
+                    * dspMath::Pow(fingerSoftestSlipMm / fingerHardestSlipMm, 1.0 - v)
+                    * softTouch
+                    * dspMath::Exp(-1.2 * 0.14 * forceDeviation + 0.185 * slipDraw);
+        }
+    }
+    else
+    {
+        release *= std::clamp(dspMath::Pow(v / 0.5, -1.4 * 1.2) * dspMath::Pow(touch, -1.2), 0.4, 10.0)
+                 * dspMath::Exp(-1.2 * 0.14 * forceDeviation + 0.185 * slipDraw);
+    }
     {
         const double pRef = std::clamp(1.0 - controls.pluckDistance / measuredOn, 0.5, 0.98);
         const double refCompliance = std::max(1.0e-4, pRef * (1.0 - pRef));
@@ -4652,20 +5314,157 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
     // Left of the ji the stroke plucks the rest of the string, from the ji
     // to the unkaku, and the speaking length rings on.
     const bool rest = (style & leftStroke) != 0;
+    const LoopCold& targetCold = rest ? rings.restCold : rings.speakingCold;
+    const bool allowAxialPhantom = !rest && realism_.axialScrapeAndPhantom
+        && voice.axialSpeakingWaves && (targetCold.loopDelay[0] / releasedRatio >= 8.0);
+    int axialSeedCount = 0;
+    if (allowAxialPhantom)
+    {
+        if (!voice.axialStretchActive)
+        {
+            rings.axialDisp.fill(0.0f);
+            voice.axialDispWrite = 0;
+            voice.axialValidAge = 0;
+            voice.axialDispPeak = 0.0f;
+        }
+        voice.axialRereference = true;
+        voice.axialActive = true;
+        voice.axialStretchActive = true;
+        voice.axialQuietSamples = 0;
+    }
+    const auto seedAxialPlane = [&] (int planeIndex, const double* planeWave, int planeCount, double planeMean) noexcept
+    {
+        if (!allowAxialPhantom || planeCount <= 0)
+            return;
+        const int capped = std::min(planeCount, axialDispCapacity - 8);
+        // Project speaking outgoing half-wave velocity (0.5 * c * dy/dx) at
+        // nominal 30/70 normalShare and integrate (with d'Alembert factor 2.0)
+        // over sample time into full SI transverse string displacement (m).
+        const double planeWeight = 2.0 * (planeIndex == 0 ? 0.5477225575051661 : 0.8366600265340756) / sampleRate_;
+        double running = 0.0;
+        double runningMean = 0.0;
+        for (int k = 0; k < capped; ++k)
+        {
+            running += (planeWave[static_cast<std::size_t>(k)] - planeMean) * planeWeight;
+            s.pluckScratch[static_cast<std::size_t>(k)] = running;
+            runningMean += running;
+        }
+        runningMean /= static_cast<double>(capped);
+        for (int k = 0; k < capped; ++k)
+        {
+            const auto slot = static_cast<std::size_t>((voice.axialDispWrite - capped + k) & (axialDispCapacity - 1));
+            const float d = static_cast<float>(s.pluckScratch[static_cast<std::size_t>(k)] - runningMean);
+            rings.axialDisp[slot] += d;
+            voice.axialDispPeak = std::max(voice.axialDispPeak, dspMath::Abs(rings.axialDisp[slot]));
+        }
+        axialSeedCount = std::max(axialSeedCount, capped);
+    };
     LoopPair& targetPair = rest ? voice.rest : voice.speaking;
     LoopRings& targetRings = rest ? rings.rest : rings.speaking;
-    const LoopCold& targetCold = rest ? rings.restCold : rings.speakingCold;
     for (int plane = 0; plane < 2; ++plane)
     {
         const auto uPlane = static_cast<std::size_t>(plane);
         const double waveSpeed = 2.0 * length * frequency;
         const double segment = rest ? voice.leftLength : length;
         const double pluckPoint = rest ? std::min(leftDistance, 0.5 * segment) : position * length;
+        const double strokeSign = ((style & backStroke) != 0 ? -1.0 : 1.0);
         // The displacement the held force sets, A = F x (L - x) / (T L), the
         // other way for the tsume's back.
         const double amplitude = force * pluckPoint * (segment - pluckPoint) / (voice.tension * segment)
                                * fastSqrt(plane == 0 ? normalShare : 1.0 - normalShare)
-                               * ((style & backStroke) != 0 ? -1.0 : 1.0);
+                               * strokeSign;
+        const bool isHarmonic = (style & harmonicStroke) != 0 && !rest;
+        const double stretchB = rest ? voice.leftInharmonicity : voice.inharmonicity;
+        const double period = std::min(targetCold.loopDelay[uPlane] / releasedRatio, static_cast<double>(delayCapacity - 8));
+        std::array<double, delayCapacity>& wave = s.pluckWave;
+
+        if (realism_.physicalPluckRelease && !tsume)
+        {
+            // Mechanism D (bare-finger pizzicato): Exact continuous-time one-pole
+            // slip wave, analytical O(N) stiff-string point-pluck bending
+            // compliance, fingertip pulp compression, and single-pass causal
+            // bridge unloading (ContinuousPluckRelease.h).
+            const double pulpCompression = 1.06 - 0.20 * v * v;
+            const double planeRelease = release * (plane == 0 ? pulpCompression : 1.16);
+            const double tau = planeRelease * sampleRate_;
+            const double posShare = std::clamp(pluckPoint / segment, 0.01, 0.99);
+            const double high = 0.5 * waveSpeed * amplitude / pluckPoint;
+            const double low = -0.5 * waveSpeed * amplitude / (segment - pluckPoint);
+
+            int count = protocodus::dsp::pickups::ReleasedPluck(wave, period, posShare, high, low, tau);
+            double stiffOffset = protocodus::dsp::pickups::ApplyPointPluckBending(
+                wave, period, posShare, high, low, tau, stretchB);
+            double heldBridgeVelocity = high;
+
+            if (isHarmonic)
+            {
+                std::array<double, delayCapacity>& mirror = s.pluckScratch;
+                const int mirrorCount = protocodus::dsp::pickups::ReleasedPluck(
+                    mirror, period, 1.0 - posShare, low, high, tau);
+                const double mirrorOffset = protocodus::dsp::pickups::ApplyPointPluckBending(
+                    mirror, period, 1.0 - posShare, low, high, tau, stretchB);
+                count = std::min(count, mirrorCount);
+                for (int k = 0; k < count; ++k)
+                    wave[static_cast<std::size_t>(k)] = 0.5 * (wave[static_cast<std::size_t>(k)]
+                                                             + mirror[static_cast<std::size_t>(k)]);
+                stiffOffset = 0.5 * (stiffOffset + mirrorOffset);
+                heldBridgeVelocity = 0.5 * (high + low);
+            }
+
+            double mean = 0.0;
+            for (int k = 0; k < count; ++k)
+                mean += wave[static_cast<std::size_t>(k)];
+            mean = count > 0 ? mean / count : 0.0;
+            History::AddFirstTrip(
+                wave.data(), count, mean, targetRings.pending[uPlane].data(), targetPair.write,
+                targetPair.pendingAhead[uPlane], rings.squares.data(), voice.squaresIndex,
+                rest ? 0 : voice.roundTrip, [](double value) { return ringSquare(value * value); });
+            seedAxialPlane(plane, wave.data(), count, mean);
+
+            if (!rest)
+            {
+                protocodus::dsp::pickups::ReleaseUnloading unload {};
+                if (isHarmonic)
+                {
+                    const auto u1 = protocodus::dsp::pickups::ComputeReleaseUnloading(
+                        period, posShare, high, low, tau, 0.0);
+                    const auto u2 = protocodus::dsp::pickups::ComputeReleaseUnloading(
+                        period, 1.0 - posShare, low, high, tau, 0.0);
+                    const double startAvg = 0.5 * (protocodus::dsp::pickups::ReleasedStart(period, posShare, high, low, tau)
+                                                 + protocodus::dsp::pickups::ReleasedStart(period, 1.0 - posShare, low, high, tau))
+                                          + stiffOffset;
+                    unload.first = tau > 0.0
+                        ? (heldBridgeVelocity - startAvg) * tau * (-dspMath::Expm1(-1.0 / tau))
+                        : 0.0;
+                    unload.decay = u1.decay != 0.0 ? u1.decay : u2.decay;
+                }
+                else
+                {
+                    unload = protocodus::dsp::pickups::ComputeReleaseUnloading(
+                        period, posShare, high, low, tau, stiffOffset);
+                }
+                if (unload.first != 0.0)
+                {
+                    voice.unloading[uPlane] += unload.first;
+                    voice.unloadingDecay[uPlane] = unload.decay;
+                    voice.unloadingLeft[uPlane] = std::max(voice.unloadingLeft[uPlane],
+                        static_cast<int>(dspMath::Ceil(16.118 * tau)) + 1);
+                }
+            }
+
+            const double heldForce = 2.0 * voice.impedance * heldBridgeVelocity;
+            if (plane == 0)
+            {
+                for (std::size_t c = 0; c < barCoordinates; ++c)
+                    preload[c] += heldForce * port[c];
+            }
+            else
+            {
+                preload[voice.tipCoordinate()] += heldForce;
+            }
+            continue;
+        }
+
         const double kink = amplitude * (1.0 / pluckPoint + 1.0 / (segment - pluckPoint));
         // The held string stays fixed at both ends, including where a broad
         // fingertip reaches one. Project a midpoint harmonic in physical
@@ -4673,22 +5472,10 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
         // introduces no interpolation error in that projection (PluckShape.h).
         // Speaking strokes pass the unpressed inharmonicity; any over-correction
         // under oshide's higher tension is negligible at these B values.
-        const detail::PluckShape displacement(segment, pluckPoint, contact,
-                                              (style & harmonicStroke) != 0 && !rest,
-                                              rest ? voice.leftInharmonicity : voice.inharmonicity);
+        const detail::PluckShape displacement(segment, pluckPoint, contact, isHarmonic, stretchB);
         const auto shape = [&] (double x) { return kink * displacement(x); };
-        // The wave reaching the bridge over the next round trip, one period
-        // of the loop: first the half that travels straight there,
-        // (c/2) y0'(c t), then the half that went to the fixed end,
-        // (c/2) y0'(2L - c t). Each sample holds its cell's mean slope, which
-        // band-limits the release; the last cell ends at the round trip.
-        // Fixed capacity covers every supported key, rate and downward
-        // gesture. Bound a future/custom design too, before indexing the
-        // scratch wave; clipping only its count would change the wave shape.
-        const double period = std::min(targetCold.loopDelay[uPlane] / releasedRatio, static_cast<double>(delayCapacity - 8));
         const int count = static_cast<int>(dspMath::Ceil(period));
         const double cellLength = 2.0 * segment / period;
-        std::array<double, delayCapacity>& wave = s.pluckWave;
         double mean = 0.0;
         for (int k = 0; k < count; ++k)
         {
@@ -4703,6 +5490,104 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
                 integral = (shape(segment) - shape(start)) + (shape(segment) - shape(2.0 * segment - end));
             wave[static_cast<std::size_t>(k)] = 0.5 * waveSpeed * integral / cellLength;
         }
+
+        if (realism_.physicalPluckRelease && tsume)
+        {
+            // Mechanism D (tsume): Superpose the physical localized transverse
+            // velocity pulse imparted by the moving ivory tsume bevel on the
+            // contact segment (PickRelease.h), screened by 1/(1 + B n^2) via
+            // PickBendingProfile when B > 0 so stiff-string modal compliance
+            // holds across every harmonic.
+            const double posShare = std::clamp(pluckPoint / segment, 0.01, 0.95);
+            const double sigma = std::max(contact / (2.0 * segment), 1.0e-9);
+            const double bendWidth = stretchB > 0.0 ? dspMath::Sqrt(stretchB) / (2.0 * pi) : 0.0;
+            const double cornerA = 0.5 * posShare;
+            const double cornerB = 1.0 - cornerA;
+            const double mirrorA = 0.5 * (1.0 - posShare);
+            const double mirrorB = 1.0 - mirrorA;
+            const double stepWidth = sigma * dspMath::kSqrt2;
+            const auto flexPrimitive = [&] (double ph, double center) noexcept
+            {
+                double sum = 0.0;
+                for (int img = -2; img <= 2; ++img)
+                    sum += protocodus::dsp::pickups::PickRelease::Step(-(ph - center + img) / stepWidth);
+                return sum;
+            };
+            const auto flexPulseIntegral = [&] (double ph0, double ph1, double cA, double cB) noexcept
+            {
+                return (flexPrimitive(ph1, cA) - flexPrimitive(ph0, cA))
+                     - (flexPrimitive(ph1, cB) - flexPrimitive(ph0, cB));
+            };
+            // Exact rate-invariant continuum mean square of the flexible Gaussian
+            // bevel dipole (independent of B so 1/(1 + B n^2) stiff-string compliance
+            // holds, and immune to cell-averaging cancellation at sub-4-sample loops).
+            const double dipoleGap = cornerB - cornerA;
+            const double dipoleOverlap = dspMath::Exp(-(dipoleGap * dipoleGap) / (4.0 * sigma * sigma));
+            const double unitPulseMeanSq = std::max(1.0e-6,
+                (isHarmonic ? 0.5 : 1.0) * (1.0 - dipoleOverlap) / (dspMath::Sqrt(pi) * sigma));
+            const double flexWaveMeanSq = 0.25 * waveSpeed * waveSpeed * amplitude * amplitude
+                                        * (1.0 / pluckPoint + 1.0 / (segment - pluckPoint)) / segment;
+            const double addedMeanSq = tsumeKineticShare * dspMath::Pow(v, 1.6) * flexWaveMeanSq;
+            const double pulseScale = strokeSign * protocodus::dsp::pickups::PickRelease::VelocityRatio(
+                addedMeanSq, 0.0, unitPulseMeanSq,
+                protocodus::dsp::pickups::PickRelease::VelocityLaw::Kinetic);
+
+            if (pulseScale != 0.0)
+            {
+                if (!(bendWidth > 0.0))
+                {
+                    for (int k = 0; k < count; ++k)
+                    {
+                        const double ph0 = static_cast<double>(k) / period;
+                        const double ph1 = std::min(1.0, static_cast<double>(k + 1) / period);
+                        if (!(ph1 > ph0))
+                            continue;
+                        double flexCell = flexPulseIntegral(ph0, ph1, cornerA, cornerB) * period;
+                        if (isHarmonic)
+                            flexCell = 0.5 * (flexCell - flexPulseIntegral(ph0, ph1, mirrorA, mirrorB) * period);
+                        wave[static_cast<std::size_t>(k)] += pulseScale * flexCell;
+                    }
+                }
+                else
+                {
+                    const protocodus::dsp::pickups::PickBendingProfile pulseProfile(sigma, bendWidth);
+                    const double invW2 = 1.0 / (bendWidth * bendWidth);
+                    const auto stiffPulseIntegral = [&] (double ph0, double ph1, double cA, double cB) noexcept
+                    {
+                        constexpr std::array<double, 3> gt {
+                            0.5 - 0.3872983346207417, 0.5, 0.5 + 0.3872983346207417
+                        };
+                        constexpr std::array<double, 3> gw { 5.0 / 18.0, 8.0 / 18.0, 5.0 / 18.0 };
+                        double sum = 0.0;
+                        const double panelSpan = 0.25 * (ph1 - ph0);
+                        for (int panel = 0; panel < 4; ++panel)
+                        {
+                            const double pStart = ph0 + panel * panelSpan;
+                            for (std::size_t q = 0; q < 3; ++q)
+                            {
+                                const double ph = pStart + gt[q] * panelSpan;
+                                const double density = (pulseProfile.Corner(ph - cA)
+                                                      - pulseProfile.Corner(ph - cB)) * invW2;
+                                sum += gw[q] * density;
+                            }
+                        }
+                        return sum * panelSpan;
+                    };
+                    for (int k = 0; k < count; ++k)
+                    {
+                        const double ph0 = static_cast<double>(k) / period;
+                        const double ph1 = std::min(1.0, static_cast<double>(k + 1) / period);
+                        if (!(ph1 > ph0))
+                            continue;
+                        double pulseCell = stiffPulseIntegral(ph0, ph1, cornerA, cornerB) * period;
+                        if (isHarmonic)
+                            pulseCell = 0.5 * (pulseCell - stiffPulseIntegral(ph0, ph1, mirrorA, mirrorB) * period);
+                        wave[static_cast<std::size_t>(k)] += pulseScale * pulseCell;
+                    }
+                }
+            }
+        }
+
         // The release: the held force unloads exponentially as the string
         // slides off, as Acustra's slip does (a Gaussian release of the same
         // time left a lyre harp phrase 10 dB short of its recording from
@@ -4728,6 +5613,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
             wave.data(), count, mean, targetRings.pending[uPlane].data(), targetPair.write, targetPair.pendingAhead[uPlane],
             rings.squares.data(), voice.squaresIndex, rest ? 0 : voice.roundTrip,
             [](double value) { return ringSquare(value * value); });
+        seedAxialPlane(plane, wave.data(), count, mean);
         // The held force stood on the bridge before the release: the body
         // starts deflected under it, so only what the release changes
         // reaches it, and the top springs back as the wave's mean force
@@ -4742,6 +5628,23 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
         {
             preload[voice.tipCoordinate()] += heldForce;
         }
+    }
+    if (axialSeedCount > 0)
+    {
+        // Copy cyclic guard samples across the full 1.5 * period retarded span
+        // (shear <= 0.5 in AxialStretch::SlopeIntegral) so outgoingEnd_ reads a
+        // continuous periodic wave without any uninitialized step discontinuity.
+        const int guard = std::min(axialSeedCount / 2 + 8, axialDispCapacity - axialSeedCount - 2);
+        for (int g = 1; g <= guard; ++g)
+        {
+            const auto dst = static_cast<std::size_t>((voice.axialDispWrite - axialSeedCount - g) & (axialDispCapacity - 1));
+            const auto src = static_cast<std::size_t>((voice.axialDispWrite - ((g - 1) % axialSeedCount) - 1) & (axialDispCapacity - 1));
+            rings.axialDisp[dst] = rings.axialDisp[src];
+        }
+        // Start validAge at 4 on a fresh release so the arriving 4.5 cm pluck
+        // kink sweeps causally into SlopeIntegral over the first round trip,
+        // exciting the true longitudinal release transient (matching Aculyre).
+        voice.axialValidAge = std::max(voice.axialValidAge, 4);
     }
     voice.squaresSum = History::EnergySum(rings.squares.data(), voice.squaresIndex, voice.roundTrip);
     voice.energy = voice.squaresSum / voice.roundTrip;
@@ -4858,6 +5761,38 @@ ACUKOTO_NOINLINE void AcukotoEngine::sleep() noexcept
             voice.leftQuietSamples = 0;
             voice.dampingDirty = true;
         }
+        voice.unloading = {};
+        voice.unloadingDecay = {};
+        voice.unloadingLeft = {};
+        voice.axialLastStretch = 0.0;
+        voice.axialDispPeak = 0.0f;
+        voice.axialHandDamping = 1.0f;
+        voice.axialSampleDamping = 1.0f;
+        voice.axialRestSampleDamping = 1.0f;
+        voice.axialDispWrite = 0;
+        voice.axialValidAge = 0;
+        voice.axialQuietSamples = 0;
+        voice.axialActive = false;
+        voice.axialStretchActive = false;
+        voice.axialRereference = true;
+        voice.axialScrapeSpeak = 0.0f;
+        voice.axialScrapeRest = 0.0f;
+        rings.axialDisp.fill(0.0f);
+        rings.axialSpeaking.writeIndex = 0;
+        rings.axialSpeaking.thiranY1 = rings.axialSpeaking.lossY1 = rings.axialSpeaking.force = 0.0f;
+        rings.axialSpeaking.bandState = {};
+        rings.axialSpeaking.ring.fill(0.0f);
+        rings.axialRest.writeIndex = 0;
+        rings.axialRest.thiranY1 = rings.axialRest.lossY1 = rings.axialRest.force = 0.0f;
+        rings.axialRest.bandState = {};
+        rings.axialRest.ring.fill(0.0f);
+    }
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        const auto uch = static_cast<std::size_t>(ch);
+        s.mic[uch].Clear();
+        s.proximity[uch].Reset();
+        s.nearFieldFilter[uch].Reset();
     }
     s.bank.Reset();
     s.modalPast = {};
@@ -4990,6 +5925,11 @@ ACUKOTO_NOINLINE void AcukotoEngine::runControlTick() noexcept
         History::ResizeEnergyWindow(rings.squares.data(), voice.squaresIndex, roundTrip,
                                     voice.roundTrip, voice.squaresSum);
     }
+    if (realism_.studioMicrophones)
+    {
+        s.mic[0].FlushTiny(1.0e-30);
+        s.mic[1].FlushTiny(1.0e-30);
+    }
 }
 
 ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* right, int numSamples) noexcept
@@ -5025,6 +5965,10 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
             runControlTick();
 
         BarVector drive {};
+#if defined(ACUKOTO_ENERGY_DIAGNOSTICS)
+        BarVector externalPortForce {};
+#endif
+        const bool doAxial = realism_.axialScrapeAndPhantom;
         for (int index = 0; index < count; ++index)
         {
             const auto idx = static_cast<std::size_t>(index);
@@ -5045,13 +5989,190 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
             leftNormalIn[idx] = ln;
             leftParallelIn[idx] = lp;
             const double twiceZ = 2.0 * voice.impedance;
-            drive[static_cast<std::size_t>(voice.ji)] += twiceZ * (vn + ln);
-            drive[voice.tipCoordinate()] += twiceZ * (vp + lp);
+            const auto jiCoord = static_cast<std::size_t>(voice.ji);
+            const auto tipCoord = voice.tipCoordinate();
+            drive[jiCoord] += twiceZ * (vn + ln);
+            drive[tipCoord] += twiceZ * (vp + lp);
+            // Mechanism D: bare-finger causal bridge unloading transient.
+            if (voice.unloadingLeft[0] > 0)
+            {
+                const double fUnload = twiceZ * voice.unloading[0];
+                drive[jiCoord] += fUnload;
+#if defined(ACUKOTO_ENERGY_DIAGNOSTICS)
+                externalPortForce[jiCoord] += fUnload;
+#endif
+                voice.unloading[0] *= voice.unloadingDecay[0];
+                if (--voice.unloadingLeft[0] <= 0 || dspMath::Abs(voice.unloading[0]) < 1.0e-12)
+                {
+                    voice.unloading[0] = 0.0;
+                    voice.unloadingLeft[0] = 0;
+                }
+            }
+            if (voice.unloadingLeft[1] > 0)
+            {
+                const double fUnload = twiceZ * voice.unloading[1];
+                drive[tipCoord] += fUnload;
+#if defined(ACUKOTO_ENERGY_DIAGNOSTICS)
+                externalPortForce[tipCoord] += fUnload;
+#endif
+                voice.unloading[1] *= voice.unloadingDecay[1];
+                if (--voice.unloadingLeft[1] <= 0 || dspMath::Abs(voice.unloading[1]) < 1.0e-12)
+                {
+                    voice.unloading[1] = 0.0;
+                    voice.unloadingLeft[1] = 0;
+                }
+            }
             // The loop's mean squared velocity over a round trip; both
             // directions' slopes count, hence the factor in glidePerEnergy.
             const float square = ringSquare(vn * vn + vp * vp);
             History::PushEnergy(rings.squares.data(), voice.squaresIndex, voice.roundTrip,
                                 voice.squaresSum, square);
+
+            // Mechanism E: Longitudinal waves from suri/chirashi scrapes and
+            // strictly passive feedforward transverse slope-integral phantom
+            // partials across the tall ji (zero closed-loop parametric gain).
+            if (doAxial)
+            {
+                float speakIn = voice.axialScrapeSpeak;
+                float restIn = voice.axialScrapeRest;
+                voice.axialScrapeSpeak = 0.0f;
+                voice.axialScrapeRest = 0.0f;
+
+                if (voice.axialStretchActive)
+                {
+                    const float period = static_cast<float>(std::clamp(
+                        rings.speakingCold.loopDelay[0] / voice.loopRatio,
+                        2.0, static_cast<double>(axialDispCapacity - 8)));
+                    constexpr unsigned dispMask = static_cast<unsigned>(axialDispCapacity - 1);
+                    const int wholeP = static_cast<int>(period);
+                    const float fracP = period - static_cast<float>(wholeP);
+                    const unsigned wIdx = static_cast<unsigned>(voice.axialDispWrite);
+                    const float dA = rings.axialDisp[(wIdx - static_cast<unsigned>(wholeP)) & dispMask];
+                    const float dB = rings.axialDisp[(wIdx - static_cast<unsigned>(wholeP) - 1u) & dispMask];
+                    const float muteGain = voice.muted ? static_cast<float>(1.0 - voice.speaking.muteCoefficient) : 1.0f;
+                    const float roundTripGain = voice.axialBaseDecay * voice.axialHandDamping * muteGain;
+                    const float nextDisp = roundTripGain * (dA + fracP * (dB - dA));
+                    const float storedDisp = dspMath::Abs(nextDisp) >= 1.0e-11f ? nextDisp : 0.0f;
+                    rings.axialDisp[wIdx & dispMask] = storedDisp;
+                    voice.axialDispWrite = static_cast<int>((wIdx + 1u) & dispMask);
+                    if (voice.axialValidAge < axialDispCapacity)
+                        ++voice.axialValidAge;
+                    voice.axialDispPeak = std::max(dspMath::Abs(storedDisp), 0.995f * voice.axialDispPeak);
+
+                    if (!voice.axialSpeakingWaves || period < 8.0f
+                        || voice.axialDispPeak < 1.0e-7f || voice.squaresSum <= 1.0e-9 * voice.roundTrip)
+                    {
+                        voice.axialStretchActive = false;
+                        voice.axialDispPeak = 0.0f;
+                        voice.axialRereference = true;
+                    }
+                    else
+                    {
+                        const float sum = rings.axialStretch.SlopeIntegral<protocodus::dsp::filters::AxialReduction::Alternating>(
+                            rings.axialDisp, voice.axialDispWrite, period,
+                            voice.axialSpeakingWaves ? rings.axialSpeaking.roundTrip : 0.0f,
+                            rings.axialSpeaking.stride, voice.axialValidAge, rings.axialCells);
+                        const double stretch = static_cast<double>(period) * static_cast<double>(sum)
+                                             * static_cast<double>(rings.axialSpeaking.stretchScale);
+                        if (dspMath::IsFinite(stretch))
+                        {
+                            if (voice.axialRereference)
+                            {
+                                voice.axialLastStretch = stretch;
+                                voice.axialRereference = false;
+                            }
+                            const float dStretch = dspMath::NarrowAbove(stretch - voice.axialLastStretch, 1.0e-14);
+                            voice.axialLastStretch = stretch;
+                            speakIn += dStretch;
+                            restIn += static_cast<float>(jiNotchAxialTransmit) * dStretch;
+                            voice.axialActive = true;
+                        }
+                    }
+                }
+
+                if (voice.axialActive)
+                {
+                    const float tSpeak = rings.axialSpeaking.Process<false>(speakIn, voice.axialSpeakingWaves);
+                    const float tRest = rings.axialRest.Process<false>(restIn, voice.axialRestWaves);
+                    const float speakHand = voice.axialSampleDamping
+                        * (voice.muted ? static_cast<float>(1.0 - voice.speaking.muteCoefficient) : 1.0f);
+                    if (speakHand < 1.0f)
+                    {
+                        if (voice.axialSpeakingWaves)
+                        {
+                            constexpr int awMask = protocodus::dsp::filters::AxialWave::ringSize - 1;
+                            rings.axialSpeaking.ring[static_cast<std::size_t>((rings.axialSpeaking.writeIndex - 1) & awMask)] *= speakHand;
+                        }
+                        else
+                        {
+                            rings.axialSpeaking.force *= speakHand;
+                        }
+                    }
+                    if (voice.axialRestSampleDamping < 1.0f)
+                    {
+                        if (voice.axialRestWaves)
+                        {
+                            constexpr int awMask = protocodus::dsp::filters::AxialWave::ringSize - 1;
+                            rings.axialRest.ring[static_cast<std::size_t>((rings.axialRest.writeIndex - 1) & awMask)] *= voice.axialRestSampleDamping;
+                        }
+                        else
+                        {
+                            rings.axialRest.force *= voice.axialRestSampleDamping;
+                        }
+                    }
+                    // Flush float states well above FLT_MIN (1.175e-38) so x86-64
+                    // MXCSR underflow/denormal flags never trip with FTZ/DAZ off.
+                    const auto flushAxial = [] (protocodus::dsp::filters::AxialWave& aw) noexcept
+                    {
+                        if (dspMath::Abs(aw.thiranY1) < 1.0e-14f) aw.thiranY1 = 0.0f;
+                        if (dspMath::Abs(aw.lossY1) < 1.0e-14f) aw.lossY1 = 0.0f;
+                        if (dspMath::Abs(aw.force) < 1.0e-14f) aw.force = 0.0f;
+                        for (auto& z : aw.bandState)
+                            if (dspMath::Abs(z[0]) < 1.0e-14f && dspMath::Abs(z[1]) < 1.0e-14f)
+                                z = {};
+                    };
+                    flushAxial(rings.axialSpeaking);
+                    flushAxial(rings.axialRest);
+
+                    const double axialDiff = static_cast<double>(tSpeak) - static_cast<double>(tRest);
+                    const double fHeave = -(static_cast<double>(tSpeak) * voice.axialSinSpeak
+                                          + static_cast<double>(tRest) * voice.axialSinRest)
+                                        + jiPitchMomentCoupling * axialDiff;
+                    const double fRock = jiObliqueLateralSkew * axialDiff;
+                    drive[jiCoord] += fHeave;
+                    drive[tipCoord] += fRock;
+#if defined(ACUKOTO_ENERGY_DIAGNOSTICS)
+                    externalPortForce[jiCoord] += fHeave;
+                    externalPortForce[tipCoord] += fRock;
+#endif
+                    const bool quiet = !voice.axialStretchActive
+                        && dspMath::Abs(speakIn) < 1.0e-12f && dspMath::Abs(restIn) < 1.0e-12f
+                        && dspMath::Abs(rings.axialSpeaking.force) < 1.0e-9f
+                        && dspMath::Abs(rings.axialRest.force) < 1.0e-9f;
+                    if (!quiet)
+                    {
+                        voice.axialQuietSamples = 0;
+                    }
+                    else
+                    {
+                        const int retireAfter = std::max(rings.axialSpeaking.ringDelay,
+                                                         rings.axialRest.ringDelay) + 8;
+                        if (++voice.axialQuietSamples > retireAfter)
+                        {
+                            voice.axialActive = false;
+                            voice.axialQuietSamples = 0;
+                            voice.axialLastStretch = 0.0;
+                            voice.axialValidAge = 0;
+                            rings.axialSpeaking.thiranY1 = rings.axialSpeaking.lossY1 = rings.axialSpeaking.force = 0.0f;
+                            rings.axialSpeaking.bandState = {};
+                            rings.axialSpeaking.ring.fill(0.0f);
+                            rings.axialRest.thiranY1 = rings.axialRest.lossY1 = rings.axialRest.force = 0.0f;
+                            rings.axialRest.bandState = {};
+                            rings.axialRest.ring.fill(0.0f);
+                        }
+                    }
+                }
+            }
         }
 
         ModeBank& bank = s.bank;
@@ -5077,7 +6198,8 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
             }
             else
             {
-                const StrikeKey& struck = strikeKeys[static_cast<std::size_t>(hit.key)];
+                const auto& activeStrikes = realism_.allEnabled() ? strikeKeys : baselineStrikeKeys;
+                const StrikeKey& struck = activeStrikes[static_cast<std::size_t>(hit.key)];
                 const StrikeHand& fist = strikeHands[static_cast<std::size_t>(struck.hand)];
                 const double elastic = fist.stiffness * hit.depth * fastSqrt(hit.depth);
                 const double push = std::max(0.0, elastic * (1.0 + hit.damping * closing));
@@ -5165,6 +6287,8 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
                          + flux(parallelIn[i], rock) + flux(leftParallelIn[i], rock);
         }
         for (std::size_t c = 0; c < barCoordinates; ++c)
+            stringPower += externalPortForce[c] * velocity[c];
+        for (std::size_t c = 0; c < barCoordinates; ++c)
         {
             bodyStringPower += plateForce[c] * modalCurrentVelocity[c];
             report.maximumVelocityError = std::max(report.maximumVelocityError,
@@ -5238,11 +6362,38 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
         // The room runs even unsent, so turning it up meets a live tail.
         double wetLeft = 0.0, wetRight = 0.0;
         s.room.Process(0.5 * (pressureLeft + pressureRight), wetLeft, wetRight);
-        const double level = s.outputGain * std::max(std::max(fastAbs(pressureLeft), fastAbs(pressureRight)),
-                                                     std::max(fastAbs(wetLeft), fastAbs(wetRight)));
+        double outLeft = 0.0, outRight = 0.0;
+        if (realism_.studioMicrophones)
+        {
+            // Mechanism F: Relative cardioid proximity shelf (1.2 m -> 0.68 m),
+            // near-field spherical parallax/diffraction cues, and Schoeps CMC 6
+            // MK 4 cardioid capsule response & FET head-amp curvature.
+            const double proxLeft = s.proximity[0].Process(pressureLeft);
+            const double proxRight = s.proximity[1].Process(pressureRight);
+            const float nfInL = dspMath::NarrowAbove(proxLeft, 1.0e-15);
+            const float nfInR = dspMath::NarrowAbove(proxRight, 1.0e-15);
+            const double nfLeft = static_cast<double>(s.nearFieldFilter[0].Process(nfInL, s.nearFieldCue[0]));
+            const double nfRight = static_cast<double>(s.nearFieldFilter[1].Process(nfInR, s.nearFieldCue[1]));
+            for (std::size_t ch = 0; ch < 2; ++ch)
+                for (std::size_t sec = 0; sec < protocodus::dsp::spatial::kNearFieldSections; ++sec)
+                {
+                    if (dspMath::Abs(s.nearFieldFilter[ch].ic1[sec]) < 1.0e-15f)
+                        s.nearFieldFilter[ch].ic1[sec] = 0.0f;
+                    if (dspMath::Abs(s.nearFieldFilter[ch].ic2[sec]) < 1.0e-15f)
+                        s.nearFieldFilter[ch].ic2[sec] = 0.0f;
+                }
+            outLeft = s.mic[0].Process(nfLeft * s.micInvAxis[0], s.output[0] * wetLeft, 0.0);
+            outRight = s.mic[1].Process(nfRight * s.micInvAxis[1], s.output[0] * wetRight, 0.0);
+        }
+        else
+        {
+            outLeft = pressureLeft + s.output[0] * wetLeft;
+            outRight = pressureRight + s.output[0] * wetRight;
+        }
+        const double dryAndOut = std::max(std::max(fastAbs(outLeft), fastAbs(outRight)),
+                                          std::max(fastAbs(pressureLeft), fastAbs(pressureRight)));
+        const double level = s.outputGain * std::max(dryAndOut, std::max(fastAbs(wetLeft), fastAbs(wetRight)));
         s.quietSamples = level > idleLevel ? 0 : s.quietSamples + 1;
-        const double outLeft = pressureLeft + s.output[0] * wetLeft;
-        const double outRight = pressureRight + s.output[0] * wetRight;
         const double micLeft = s.outputGain * (s.output[1] * outLeft + s.output[2] * outRight);
         const double micRight = s.outputGain * (s.output[1] * outRight + s.output[2] * outLeft);
         const double volume = s.output[3];
