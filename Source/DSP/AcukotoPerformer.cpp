@@ -75,6 +75,10 @@ void Performer::prepare(double sampleRate, int oversampling)
     fading_ = -1;
     silentPushes_ = 0;
     sustain_ = false;
+    panelSustain_ = false;
+    keyswitchSustain_ = false;
+    panelDamp_ = false;
+    keyswitchDamp_ = false;
     keys_ = {};
 }
 
@@ -89,6 +93,10 @@ void Performer::reset() noexcept
     activeLevel_ = fadeLength_;
     silentPushes_ = 0;
     sustain_ = false;
+    panelSustain_ = false;
+    keyswitchSustain_ = false;
+    panelDamp_ = false;
+    keyswitchDamp_ = false;
     keys_ = {};
 }
 
@@ -124,6 +132,16 @@ void Performer::noteOn(int midiNote, float velocity) noexcept
 {
     if (midiNote < 0 || midiNote >= static_cast<int>(keys_.size()) || !(velocity > 0.0f))
         return;
+    if (midiNote == keyswitchSustain)
+    {
+        setKeyswitchSustain(!keyswitchSustain_);
+        return;
+    }
+    if (midiNote == keyswitchDamp)
+    {
+        setKeyswitchDamp(true);
+        return;
+    }
     const auto note = static_cast<std::size_t>(midiNote);
     const auto tuning = static_cast<std::size_t>(active_);
     auto& key = keys_[note];
@@ -146,6 +164,13 @@ void Performer::noteOff(int midiNote) noexcept
 {
     if (midiNote < 0 || midiNote >= static_cast<int>(keys_.size()))
         return;
+    if (midiNote == keyswitchSustain)
+        return;
+    if (midiNote == keyswitchDamp)
+    {
+        setKeyswitchDamp(false);
+        return;
+    }
     auto& key = keys_[static_cast<std::size_t>(midiNote)];
     if (key.retired > 0)
         --key.retired;
@@ -171,7 +196,8 @@ void Performer::resetFaded(int index) noexcept
 {
     const auto tuning = static_cast<std::size_t>(index);
     engines_[tuning]->reset();
-    engines_[tuning]->setSustain(sustain_);
+    engines_[tuning]->setSustain(isSustainActive());
+    engines_[tuning]->setDamp(isDampActive());
     // Queued presses of this tuning have died with its voices. Their key-ups
     // must still be consumed before a later press on the same MIDI key.
     for (auto& key : keys_)
@@ -180,9 +206,34 @@ void Performer::resetFaded(int index) noexcept
 
 void Performer::setSustain(bool down) noexcept
 {
-    sustain_ = down;
+    panelSustain_ = down;
+    sustain_ = isSustainActive();
     for (auto& engine : engines_)
-        engine->setSustain(down);
+        engine->setSustain(sustain_);
+}
+
+void Performer::setKeyswitchSustain(bool down) noexcept
+{
+    keyswitchSustain_ = down;
+    sustain_ = isSustainActive();
+    for (auto& engine : engines_)
+        engine->setSustain(sustain_);
+}
+
+void Performer::setDamp(bool down) noexcept
+{
+    panelDamp_ = down;
+    const bool active = isDampActive();
+    for (auto& engine : engines_)
+        engine->setDamp(active);
+}
+
+void Performer::setKeyswitchDamp(bool down) noexcept
+{
+    keyswitchDamp_ = down;
+    const bool active = isDampActive();
+    for (auto& engine : engines_)
+        engine->setDamp(active);
 }
 
 void Performer::process(float* left, float* right, int numSamples) noexcept

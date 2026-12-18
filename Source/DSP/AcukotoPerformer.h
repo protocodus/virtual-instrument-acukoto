@@ -33,6 +33,14 @@ class Performer
 public:
     static constexpr int instrumentCount = static_cast<int>(presets.size());
     static constexpr int maxOversampling = 4;
+    // Universal performance keyswitches just below A0 (MIDI 21):
+    // G-1 (19) toggles Sustain, G#-1 (20) momentarily damps all strings.
+    static constexpr int keyswitchSustain = 19;
+    static constexpr int keyswitchDamp = 20;
+    [[nodiscard]] static constexpr bool isKeyswitch(int midiNote) noexcept
+    {
+        return midiNote == keyswitchSustain || midiNote == keyswitchDamp;
+    }
     // The engine designs up to 192 kHz, so a high host rate lowers the
     // factor: 4x runs as 2x at 88.2 and 96 kHz and as 1x above.
     static constexpr double maxEngineRate = 192000.0;
@@ -63,6 +71,13 @@ public:
     void noteOn(int midiNote, float velocity) noexcept;
     void noteOff(int midiNote) noexcept;
     void setSustain(bool down) noexcept;
+    void setKeyswitchSustain(bool down) noexcept;
+    void setDamp(bool down) noexcept;
+    void setKeyswitchDamp(bool down) noexcept;
+    [[nodiscard]] bool isSustainActive() const noexcept { return panelSustain_ || keyswitchSustain_; }
+    [[nodiscard]] bool isDampActive() const noexcept { return panelDamp_ || keyswitchDamp_; }
+    [[nodiscard]] bool isKeyswitchSustainEnabled() const noexcept { return keyswitchSustain_; }
+    [[nodiscard]] bool isKeyswitchDampEnabled() const noexcept { return keyswitchDamp_; }
 
     void process(float* left, float* right, int numSamples) noexcept;
 
@@ -124,6 +139,10 @@ private:
     int silentPushes_ { 0 };
     int stageSilence_ { 0 };
     bool sustain_ { false };
+    bool panelSustain_ { false };
+    bool keyswitchSustain_ { false };
+    bool panelDamp_ { false };
+    bool keyswitchDamp_ { false };
     bool prepared_ { false };
     double hostRate_ { 48000.0 };
     int requestedOversampling_ { 1 };

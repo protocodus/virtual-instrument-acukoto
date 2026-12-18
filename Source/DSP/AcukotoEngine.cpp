@@ -3348,6 +3348,7 @@ struct AcukotoEngine::State
     // addressing range of State* (no base-pointer spills onto the stack).
     bool idle { true };
     bool sustain { false };
+    bool damp { false };
     bool modalPastStale { false };
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACUKOTO_DISABLE_AVX2)
     bool fusedProcess { false };
@@ -4073,6 +4074,7 @@ void AcukotoEngine::reset() noexcept
     s.phaseState = {};
     s.room.Reset();
     s.sustain = false;
+    s.damp = false;
     s.idle = true;
     s.quietSamples = 0;
     s.controlCountdown = 0;
@@ -4192,8 +4194,9 @@ ACUKOTO_NOINLINE void AcukotoEngine::updateDamping(int string) noexcept
     State::StringVoice& voice = state_->strings[static_cast<std::size_t>(string)];
     const State::StringRings& rings = state_->stringRings[static_cast<std::size_t>(string)];
     voice.dampingDirty = false;
-    double rate = s.muteRate;
-    double left = s.muteRate;
+    const double dampLoss = s.damp ? handRate(0.0) : 0.0;
+    double rate = s.muteRate + dampLoss;
+    double left = s.muteRate + dampLoss;
     if (!voice.keyDown && !voice.sustained)
     {
         // The hand lies on the stretch it plucked and takes every partial at
@@ -4235,7 +4238,7 @@ ACUKOTO_NOINLINE void AcukotoEngine::updateDamping(int string) noexcept
                           rings.restCold);
     const double restAxialStep = voice.axialRestWaves
         ? std::max(1.0, static_cast<double>(rings.axialRest.roundTrip)) : 1.0;
-    const double axialLeftRate = s.muteRate
+    const double axialLeftRate = s.muteRate + dampLoss
         + ((!voice.keyDown && !voice.sustained && voice.pluckedLeft)
             ? (voice.staccato ? handRate(0.0) : s.releaseRate) : 0.0);
     voice.axialRestSampleDamping = axialLeftRate > 0.0
@@ -5268,7 +5271,9 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
     // one pitch, as a sequencer can send) counts twice, so its first key-up
     // does not let the string go under the second.
     voice.keys = voice.keyDown && voice.ownerNote == midiNote ? voice.keys + 1 : 1;
-    voice.keyDown = true;
+    voice.keyDown = !state_->damp;
+    if (state_->damp)
+        voice.keys = 0;
     voice.sustained = false;
     voice.plucked = true;
     voice.ownerNote = midiNote;
@@ -5741,6 +5746,36 @@ void AcukotoEngine::setSustain(bool down) noexcept
             voice.sustained = false;
             updateDamping(index);
         }
+    }
+}
+
+void AcukotoEngine::setDamp(bool down) noexcept
+{
+    State& s = *state_;
+    if (s.damp == down)
+        return;
+    s.damp = down;
+    if (down)
+    {
+        s.scheduledCount = 0;
+        s.tsukiIro = {};
+        s.yuri = {};
+        s.scrapes = {};
+    }
+    for (int index = 0; index < stringCount_; ++index)
+    {
+        State::StringVoice& voice = s.strings[static_cast<std::size_t>(index)];
+        if (down)
+        {
+            voice.keyDown = false;
+            voice.sustained = false;
+            voice.keys = 0;
+            voice.thumbRest = 0;
+        }
+        if (!s.idle)
+            updateDamping(index);
+        else
+            voice.dampingDirty = true;
     }
 }
 

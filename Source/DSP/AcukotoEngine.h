@@ -232,6 +232,7 @@ public:
     // sustain holds it.
     void noteOff(int midiNote) noexcept;
     void setSustain(bool down) noexcept;
+    void setDamp(bool down) noexcept;
     // The left hand presses string (0-12) behind its ji, raising it by
     // semitones (0-3), reached in `seconds` along a hand's minimum-jerk path,
     // at once for 0. Pressing a sounding string bends its note (ato-oshi).

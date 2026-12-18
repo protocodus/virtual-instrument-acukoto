@@ -1003,6 +1003,48 @@ int main()
     checkRelease();
     checkDecimator();
 
+    // Universal G-1 (19) sustain toggle and G#-1 (20) momentary damp choke.
+    {
+        auto p = std::make_unique<acukoto::Performer>();
+        p->prepare(48000.0);
+        const auto blockRms = [&](int blocks)
+        {
+            std::array<float, 64> l {}, r {};
+            double sum = 0.0;
+            for (int b = 0; b < blocks; ++b)
+            {
+                p->process(l.data(), r.data(), 64);
+                for (int i = 0; i < 64; ++i)
+                    sum += static_cast<double>(l[static_cast<std::size_t>(i)]) * l[static_cast<std::size_t>(i)]
+                         + static_cast<double>(r[static_cast<std::size_t>(i)]) * r[static_cast<std::size_t>(i)];
+            }
+            return std::sqrt(sum / (2.0 * blocks * 64.0));
+        };
+        p->noteOn(acukoto::Performer::keyswitchSustain, 0.8f);
+        p->noteOff(acukoto::Performer::keyswitchSustain);
+        p->noteOn(acukoto::Performer::keyswitchDamp, 0.8f);
+        p->noteOff(acukoto::Performer::keyswitchDamp);
+        check(blockRms(16) == 0.0, "G-1/G#-1 produce silence on a resting koto", 0.0);
+        check(p->isSustainActive() && !p->isDampActive(), "G-1 held sustain after key-up", 0.0);
+
+        p->noteOn(50, 0.8f);
+        p->noteOn(57, 0.8f);
+        p->noteOff(50);
+        p->noteOff(57);
+        const double ringing = blockRms(120);
+        check(ringing > 1.0e-3, "sustained koto chord rings", ringing);
+
+        p->noteOn(acukoto::Performer::keyswitchDamp, 0.8f);
+        blockRms(120);
+        const double damped = blockRms(40);
+        check(p->isDampActive() && damped < ringing * 0.05, "G#-1 damped sustained koto strings", damped);
+
+        p->noteOff(acukoto::Performer::keyswitchDamp);
+        p->noteOn(50, 0.8f);
+        const double openAfter = blockRms(120);
+        check(!p->isDampActive() && openAfter > ringing * 0.25, "releasing G#-1 lifted the hand", openAfter);
+    }
+
     if (failures == 0)
         std::printf("Acukoto.Engine: deterministic, block-size invariant, finite at every rate, decays, mutes, slurs with Legato, presses and lowers by hand, aligns pressed attacks, holds presses, shares chords, counts keys, rests sympathy, strikes the body below the strings, lets go at Release's rate, keeps its latches across tunings and decimates flat to 20 kHz\n");
     return failures == 0 ? 0 : 1;
