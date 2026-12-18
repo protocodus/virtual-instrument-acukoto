@@ -17,6 +17,8 @@ One demo per factory preset, one for each tuning: the opening of *Sakura sakura*
 
 ## Version history
 
+- **0.25.32** (source candidate) — Updated the pinned `ProtocodusDSP` library to `v0.105.0` (`58bc6e2`) and verified full parity across Release, sanitizer (`ASan` + `UBSan` + `float-cast-overflow`), scalar-lane, and freestanding `arm64`/`x86_64` matrices; sound, A0–C8 tuning, and calibrated levels are unchanged.
+
 - **0.25.31** (source candidate) — At 2x and 4x oversampling the output decimator is now flat to 20 kHz at 44.1 kHz hosts, where it was 1.1 dB down at 19 kHz and 7.6 dB at 20 kHz: it is the kernel chosen for Ceres (cutoff .5 of the host rate, Kaiser beta 9.04 from Kaiser's formulas for a 20 kHz to fs − 20 kHz transition), with the same 31-sample latency, and folds at most −90.8 dB into 0–20 kHz. A measured correction, not a by-ear choice: on the Hirajoshi demo the two kernels differ by a signal 61 dB under the music. 1x is unchanged, so every demo is byte-identical.
 
 - **0.25.30** (source candidate) — The output smoothers (room send, microphone mix, volume) now land exactly on their target once within `1e-12` of it: with flush-to-zero off, a send turned to zero while a string rang on drifted into the subnormals after about 7 s and made every later sample about 90 times slower (Rack Extensions set no flush-to-zero). Output is unchanged to the float.
