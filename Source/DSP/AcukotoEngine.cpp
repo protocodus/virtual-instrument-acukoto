@@ -338,9 +338,19 @@ constexpr double suriQ = 0.94;
 // zume's burst stands 2 dB over the note ringing after it (its 2.4-4.8 kHz
 // band against the note's), and suri-zume's noise, on the tsume's smooth
 // back, about 6 dB under that note's, taking the two examples as recorded at
-// one gain.
+// one gain. Those levels were fitted in 0.19.0 with no PhysicalRealism
+// mechanisms (none(), which keeps these forces with the 1.0.0 touches). As
+// shipped (all()), chirashi-zume's burst on G5 stood 1.1 dB under its note,
+// mostly from mechanism C's body (1.0 dB alone), and suri-zume on D5 8.6 dB
+// over it, mostly from mechanism E's longitudinal drag (7.8 dB alone). The
+// 0.19.0 fit's windows were not kept, so the shipping factors below (1.0.1)
+// give each stroke, against its own note at velocity 0.8, the level none()
+// gives it, within 0.02 dB (Acukoto.PhysicalRealism checks 0.5 dB). They
+// scale the whole friction, its normal load with it.
 constexpr double chirashiForce = 0.16;
 constexpr double suriForce = 0.029;
+constexpr double chirashiShippingScale = 1.16;
+constexpr double suriShippingScale = 0.285;
 // A key a semitone or a whole tone above a string presses it to the key's
 // own pitch in equal temperament, from wherever the player tuned the string
 // (StringVoice::cents): the owner's choice (Docs/decisions.md, 2026-11-01).
@@ -4550,6 +4560,8 @@ void AcukotoEngine::startScrape(bool suri, float velocity) noexcept
         scrape.filter.b0 *= norm;
         scrape.filter.b2 = -scrape.filter.b0;
         scrape.force = (suri ? suriForce : chirashiForce) * s.instrument.pluckForce * touch * dspMath::Pow(v, 1.4);
+        if (realism_.allEnabled())
+            scrape.force *= suri ? suriShippingScale : chirashiShippingScale;
         scrape.rub.Prepare(sampleRate_);
         scrape.rub.Reset(0x2545F491u ^ static_cast<std::uint32_t>(string * 2654435761u + (suri ? 97u : 31u)));
         scrape.pluckAtEnd = suri ? 0.0f : velocity;

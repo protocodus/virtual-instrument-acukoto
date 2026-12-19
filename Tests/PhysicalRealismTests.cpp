@@ -457,6 +457,90 @@ int main()
               fall48 - fall96);
     }
 
+    // 9. The scrapes stand where they were fitted. chirashiForce and
+    //    suriForce were fitted with the mechanisms off (0.19.0, Docs/
+    //    validation/technique-recordings-2026-11-07.md): chirashi-zume's
+    //    2.4-4.8 kHz burst against the note ringing after it, suri-zume's
+    //    noise against its note. No tool kept that fit's windows, so the
+    //    shipping toggles must give the stroke the level the 1.0.0 toggles
+    //    (none()) give it, each against its own note: chirashi-zume on G5
+    //    and suri-zume on D5 at velocity 0.8, within 0.5 dB. Before the
+    //    1.0.1 refit suri-zume stood 8.6 dB over it, mostly from mechanism
+    //    E, and chirashi-zume 1.1 dB under, mostly from mechanism C. The
+    //    stroke is the render with the scrape less the same render without
+    //    it.
+    {
+        struct ScrapeLevels
+        {
+            double chirashi; // burst's 2.4-4.8 kHz band over the note ringing after it at its pitch, dB
+            double suri;     // stroke rms over the note's first 0.7 s, dB
+        };
+        const auto measure = [](const acukoto::PhysicalRealism& realism)
+        {
+            auto p = std::make_unique<acukoto::Performer>();
+            p->setPhysicalRealism(realism);
+            p->prepare(48000.0, 1);
+            p->setInstrument(0);
+            auto c = acukoto::Performer::defaultControls(0, realism);
+            c.room = 0.0;
+            p->setControls(c);
+            constexpr int note = 2400;     // 50 ms
+            constexpr int scrape = 48000;  // 1 s
+            constexpr int frames = 96000;
+            const auto play = [&](int midi, int key)
+            {
+                std::vector<Event> events { { note, midi, 0.8f }, { note + 12000, midi, 0.0f } };
+                if (key >= 0)
+                {
+                    events.push_back({ scrape, key, 0.8f });
+                    events.push_back({ scrape + 2400, key, 0.0f });
+                }
+                return renderPhrase(*p, events, frames, { 64 });
+            };
+            const auto stroke = [](const std::vector<float>& with, const std::vector<float>& without)
+            {
+                std::vector<float> d(with.size());
+                for (std::size_t i = 0; i < d.size(); ++i)
+                    d[i] = with[i] - without[i];
+                return d;
+            };
+            const auto rmsDb = [](const std::vector<float>& x, int from, int to)
+            {
+                double sum = 0.0;
+                for (int i = 2 * from; i < 2 * to; ++i)
+                    sum += static_cast<double>(x[static_cast<std::size_t>(i)]) * x[static_cast<std::size_t>(i)];
+                return 10.0 * std::log10(sum / (2.0 * (to - from)) + 1.0e-30);
+            };
+            ScrapeLevels levels {};
+            {
+                const auto alone = play(79, -1);
+                const auto burst = stroke(play(79, 36), alone);
+                // The burst lasts 30 ms; its pluck then rings, measured at
+                // its fundamental (G5, the peak within 740-830 Hz), as 3.26's
+                // note was at 422 Hz: in the burst's own band the burst's
+                // ring-on outweighs the pluck.
+                double ring = -300.0;
+                for (double hz = 740.0; hz <= 830.0; hz += 2.0)
+                    ring = std::max(ring, toneDbStereo(burst, 48000.0, scrape + 2400, scrape + 12000, hz));
+                levels.chirashi = bandDbStereo(burst, 48000.0, scrape + 96, scrape + 1440, 2400, 4800, 50) - ring;
+            }
+            {
+                const auto alone = play(74, -1);
+                const auto noise = stroke(play(74, 37), alone);
+                levels.suri = rmsDb(noise, scrape, scrape + 33600) - rmsDb(alone, note, note + 33600);
+            }
+            return levels;
+        };
+        const ScrapeLevels fitted = measure(acukoto::PhysicalRealism::none());
+        const ScrapeLevels shipping = measure(acukoto::PhysicalRealism::all());
+        std::printf("scrapes: chirashi %.2f dB (fitted %.2f), suri %.2f dB (fitted %.2f)\n",
+                    shipping.chirashi, fitted.chirashi, shipping.suri, fitted.suri);
+        check(std::abs(shipping.chirashi - fitted.chirashi) < 0.5,
+              "chirashi-zume's burst left its fitted level against its note (dB)", shipping.chirashi - fitted.chirashi);
+        check(std::abs(shipping.suri - fitted.suri) < 0.5,
+              "suri-zume's stroke left its fitted level against its note (dB)", shipping.suri - fitted.suri);
+    }
+
     if (failures == 0)
         std::printf("Acukoto.PhysicalRealism: PASS\n");
     return failures == 0 ? 0 : 1;
