@@ -6419,7 +6419,7 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
         double outLeft = 0.0, outRight = 0.0;
         if (realism_.studioMicrophones)
         {
-            // Mechanism F: Relative cardioid proximity shelf (1.2 m -> 0.68 m),
+            // Mechanism F: Relative cardioid proximity shelf (1.2 m -> 0.36 m, studioPairDistance),
             // near-field spherical parallax/diffraction cues, and Schoeps CMC 6
             // MK 4 cardioid capsule response & FET head-amp curvature.
             const double proxLeft = s.proximity[0].Process(pressureLeft);
