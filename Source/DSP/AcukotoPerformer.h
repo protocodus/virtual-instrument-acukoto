@@ -33,8 +33,11 @@ class Performer
 public:
     static constexpr int instrumentCount = static_cast<int>(presets.size());
     static constexpr int maxOversampling = 4;
-    // Universal performance keyswitches just below A0 (MIDI 21):
-    // G-1 (19) toggles Sustain, G#-1 (20) momentarily damps all strings.
+    // Universal performance keyswitches just below the lowest technique key
+    // (MIDI 21), named as Reason names keys (C3 = 60), the portfolio's
+    // keyswitch convention: G-1 (19) toggles Sustain, G#-1 (20) damps every
+    // string while held. This repository's own names (A0 = 21, D3 = 50) call
+    // them G0 and G#0.
     static constexpr int keyswitchSustain = 19;
     static constexpr int keyswitchDamp = 20;
     [[nodiscard]] static constexpr bool isKeyswitch(int midiNote) noexcept
