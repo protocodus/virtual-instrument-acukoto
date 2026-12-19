@@ -5576,8 +5576,35 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
                 {
                     const protocodus::dsp::pickups::PickBendingProfile pulseProfile(sigma, bendWidth);
                     const double invW2 = 1.0 / (bendWidth * bendWidth);
+                    // PickBendingProfile::Corner is exactly 0 at a wrapped
+                    // distance of at least its reach, 40 width + 12 sigma, when
+                    // that reach is under half a round trip (no image term
+                    // then): a cell whose every point lies that far from both
+                    // corners integrates to +0, which the sum below would
+                    // also give. About 70% of a koto string's cells do, and
+                    // each still cost 24 Corner calls' wrapping and image
+                    // loop at the pluck; the margin keeps the test clear of
+                    // rounding at its edge.
+                    const double pulseReach = 40.0 * bendWidth + 12.0 * sigma + 1.0e-9;
+                    const bool canSkipCells = sigma <= 1.0 && bendWidth <= 1.0 && pulseReach < 0.25;
+                    const auto beyondReach = [&] (double ph0, double ph1, double corner) noexcept
+                    {
+                        // The cell [ph0, ph1] and the corner lie within
+                        // [0, 1]; away from the corner the cell's least
+                        // circular distance from it is at one of its ends.
+                        if (corner >= ph0 && corner <= ph1)
+                            return false;
+                        const auto circular = [] (double d) noexcept
+                        {
+                            const double a = dspMath::Abs(d);
+                            return std::min(a, 1.0 - a);
+                        };
+                        return std::min(circular(ph0 - corner), circular(ph1 - corner)) >= pulseReach;
+                    };
                     const auto stiffPulseIntegral = [&] (double ph0, double ph1, double cA, double cB) noexcept
                     {
+                        if (canSkipCells && beyondReach(ph0, ph1, cA) && beyondReach(ph0, ph1, cB))
+                            return 0.0;
                         constexpr std::array<double, 3> gt {
                             0.5 - 0.3872983346207417, 0.5, 0.5 + 0.3872983346207417
                         };
