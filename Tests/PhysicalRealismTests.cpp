@@ -430,6 +430,33 @@ int main()
               "multi-rate physical realism render failed", sr);
     }
 
+    // 8. Mechanism E's phantom partials decay at one rate whatever the sample
+    //    rate. G4 plucked hard drives a phantom near 4.7 kHz; its fall from
+    //    10-30 ms to 90-110 ms after the pluck must agree at 48 and 96 kHz.
+    //    The shadow read one period back by linear interpolation lost
+    //    cos(w/2) of each partial every period: the phantom fell 20 dB at
+    //    48 kHz where it fell 11 at 96 kHz (1.0.0).
+    {
+        const auto phantomFall = [](double sr)
+        {
+            auto p = std::make_unique<acukoto::Performer>();
+            p->prepare(sr, 1);
+            p->setInstrument(0);
+            auto c = acukoto::Performer::defaultControls(0);
+            c.room = 0.0;
+            p->setControls(c);
+            const auto out = renderPhrase(*p, { { static_cast<int>(0.01 * sr), 67, 0.9f } },
+                                          static_cast<int>(0.13 * sr), { 64 });
+            const auto at = [sr](double seconds) { return static_cast<int>(seconds * sr); };
+            return bandDbStereo(out, sr, at(0.10), at(0.12), 4550, 4850, 25)
+                 - bandDbStereo(out, sr, at(0.02), at(0.04), 4550, 4850, 25);
+        };
+        const double fall48 = phantomFall(48000.0);
+        const double fall96 = phantomFall(96000.0);
+        check(std::abs(fall48 - fall96) < 3.0, "Mechanism E phantom decay depends on the sample rate (dB)",
+              fall48 - fall96);
+    }
+
     if (failures == 0)
         std::printf("Acukoto.PhysicalRealism: PASS\n");
     return failures == 0 ? 0 : 1;

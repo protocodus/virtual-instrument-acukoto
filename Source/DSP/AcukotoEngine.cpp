@@ -3196,6 +3196,9 @@ struct AcukotoEngine::State
         float axialSampleDamping { 1.0f };
         float axialRestSampleDamping { 1.0f };
         float axialDispPeak { 0.0f };
+        // The shadow's fractional read: the last output of its first-order
+        // allpass, so the recirculating copy keeps every partial's amplitude.
+        float axialReadState { 0.0f };
         int axialDispWrite { 0 };
         int axialValidAge { 0 };
         int axialQuietSamples { 0 };
@@ -4027,6 +4030,7 @@ void AcukotoEngine::reset() noexcept
         voice.unloadingLeft = {};
         voice.axialLastStretch = 0.0;
         voice.axialDispPeak = 0.0f;
+        voice.axialReadState = 0.0f;
         voice.axialHandDamping = 1.0f;
         voice.axialSampleDamping = 1.0f;
         voice.axialRestSampleDamping = 1.0f;
@@ -5001,6 +5005,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
             rings.axialDisp.fill(0.0f);
             voice.axialValidAge = 0;
             voice.axialDispPeak = 0.0f;
+            voice.axialReadState = 0.0f;
             voice.axialStretchActive = false;
         }
     }
@@ -5099,6 +5104,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
             for (int k = 1; k <= span; ++k)
                 rings.axialDisp[static_cast<std::size_t>((voice.axialDispWrite - k) & (axialDispCapacity - 1))] *= keptAmp;
             voice.axialDispPeak *= keptAmp;
+            voice.axialReadState *= keptAmp;
         }
     }
     // The player evens the scale by what is heard (StringSpec::touch), and
@@ -5331,6 +5337,7 @@ void AcukotoEngine::pluck(int index, int midiNote, float velocity, int style) no
             voice.axialDispWrite = 0;
             voice.axialValidAge = 0;
             voice.axialDispPeak = 0.0f;
+            voice.axialReadState = 0.0f;
         }
         voice.axialRereference = true;
         voice.axialActive = true;
@@ -5801,6 +5808,7 @@ ACUKOTO_NOINLINE void AcukotoEngine::sleep() noexcept
         voice.unloadingLeft = {};
         voice.axialLastStretch = 0.0;
         voice.axialDispPeak = 0.0f;
+        voice.axialReadState = 0.0f;
         voice.axialHandDamping = 1.0f;
         voice.axialSampleDamping = 1.0f;
         voice.axialRestSampleDamping = 1.0f;
@@ -6079,14 +6087,25 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
                         rings.speakingCold.loopDelay[0] / voice.loopRatio,
                         2.0, static_cast<double>(axialDispCapacity - 8)));
                     constexpr unsigned dispMask = static_cast<unsigned>(axialDispCapacity - 1);
-                    const int wholeP = static_cast<int>(period);
+                    // One period back through a first-order allpass (Thiran),
+                    // its fraction kept in [0.5, 1.5): a linear interpolation
+                    // here lost cos(w/2) of each partial every period, so the
+                    // shadow's upper partials, and the phantom partials they
+                    // drive, died faster the lower the rate (G4's 4.7 kHz
+                    // phantom 9 dB lower at 48 kHz than at 96 kHz 0.1 s after
+                    // a pluck). The allpass loses nothing, and axialBaseDecay
+                    // alone sets the decay, as designed.
+                    const int wholeP = static_cast<int>(period - 0.5f);
                     const float fracP = period - static_cast<float>(wholeP);
+                    const float eta = (1.0f - fracP) / (1.0f + fracP);
                     const unsigned wIdx = static_cast<unsigned>(voice.axialDispWrite);
                     const float dA = rings.axialDisp[(wIdx - static_cast<unsigned>(wholeP)) & dispMask];
                     const float dB = rings.axialDisp[(wIdx - static_cast<unsigned>(wholeP) - 1u) & dispMask];
+                    const float read = eta * (dA - voice.axialReadState) + dB;
+                    voice.axialReadState = dspMath::Abs(read) >= 1.0e-11f ? read : 0.0f;
                     const float muteGain = voice.muted ? static_cast<float>(1.0 - voice.speaking.muteCoefficient) : 1.0f;
                     const float roundTripGain = voice.axialBaseDecay * voice.axialHandDamping * muteGain;
-                    const float nextDisp = roundTripGain * (dA + fracP * (dB - dA));
+                    const float nextDisp = roundTripGain * voice.axialReadState;
                     const float storedDisp = dspMath::Abs(nextDisp) >= 1.0e-11f ? nextDisp : 0.0f;
                     rings.axialDisp[wIdx & dispMask] = storedDisp;
                     voice.axialDispWrite = static_cast<int>((wIdx + 1u) & dispMask);

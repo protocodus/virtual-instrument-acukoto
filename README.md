@@ -17,6 +17,10 @@ One demo per factory preset, one for each tuning: the opening of *Sakura sakura*
 
 ## Version history
 
+### 1.0.1 — 2026-12-19 — Release review
+
+- The phantom partials of a hard pluck (the string's stretch driving its longitudinal waves) now die at the same rate at every sample rate. Their source, a copy of the plucked wave, was read back one period at a time through a linear interpolation that took the upper partials away faster the lower the rate: 0.1 s after a hard G4, its 4.7 kHz phantom stood 9 dB lower at 48 kHz than at 96 kHz. It is now read through an allpass and decays as designed (9 s⁻¹) at every rate, so at 44.1 and 48 kHz the phantom of a hard pluck lasts longer than it did; `Acukoto.Levels` is unchanged (worst key 0.05 dB).
+
 ### 1.0.0 — 2026-12-18 — Release 1.0.0 (ProtocodusDSP v0.105.0)
 
 - Release `1.0.0` (folding in the `0.25.32` source candidate with zero DSP algorithm changes): pins `ProtocodusDSP` at `v0.105.0` (`58bc6e2`), verified across Release, sanitizer (`ASan` + `UBSan` + `float-cast-overflow`), scalar-lane, and freestanding `arm64`/`x86_64` matrices; sound, A0–C8 tuning, calibrated levels, and factory demos are unchanged.
