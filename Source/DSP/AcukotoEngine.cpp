@@ -1014,6 +1014,80 @@ struct Mode
 // radiation, and runtime-dispatched AVX2/FMA3 on x86-64.
 using ModeBank = protocodus::dsp::modal::ModalBank<maxModes, 8, barCoordinates, 4>;
 static_assert(alignof(ModeBank) <= 8, "Rack heap alignment requires alignof <= 8");
+static_assert(ModeBank::kLanes == 8, "the modes' pull below reads a group as two Float4");
+using PullShape = std::array<std::array<float, ModeBank::kCapacity>, barCoordinates>;
+
+// The modes' pull on the bar, sum over the heard groups of shape[c][m]
+// s1Float[m], for `Block` coordinates from `first` at once. ModalBank's
+// portable step (Process4) sums the same products in the same order, each
+// lane over the groups in turn and then its four lanes pairwise, but keeps
+// all 26 coordinates' sums in memory, a load and a store for every
+// multiply-add; here a block's sums stay in registers (9 coordinates, 18
+// vectors, on arm64's 32; 6 on the 16 of x86-64 and the Rack's phdsp64).
+// The output is the same to the bit.
+template <std::size_t Block>
+ACUKOTO_FORCE_INLINE void pullBlock(const ModeBank::Group* bankGroups, const PullShape& shape, const std::uint16_t* groups,
+                                    std::size_t groupCount, std::size_t first, double* pull) noexcept
+{
+    Float4 lo[Block];
+    Float4 hi[Block];
+#if defined(__clang__)
+#pragma unroll
+#endif
+    for (std::size_t b = 0; b < Block; ++b)
+    {
+        lo[b] = Float4::Splat(0.0f);
+        hi[b] = Float4::Splat(0.0f);
+    }
+    for (std::size_t i = 0; i < groupCount; ++i)
+    {
+        const std::size_t g = groups[i];
+        const ModeBank::Group& group = bankGroups[g];
+        const Float4 s0 = Float4::Load(group.s1Float.data());
+        const Float4 s1 = Float4::Load(group.s1Float.data() + 4);
+        const std::size_t base = g * ModeBank::kLanes;
+#if defined(__clang__)
+#pragma unroll
+#endif
+        for (std::size_t b = 0; b < Block; ++b)
+        {
+            const float* row = shape[first + b].data() + base;
+            lo[b] = dspMath::MulAdd(lo[b], Float4::Load(row), s0);
+            hi[b] = dspMath::MulAdd(hi[b], Float4::Load(row + 4), s1);
+        }
+    }
+#if defined(__clang__)
+#pragma unroll
+#endif
+    for (std::size_t b = 0; b < Block; ++b)
+    {
+        double sum = 0.0;
+        sum += (static_cast<double>(lo[b][0]) + static_cast<double>(lo[b][1]))
+             + (static_cast<double>(lo[b][2]) + static_cast<double>(lo[b][3]));
+        sum += (static_cast<double>(hi[b][0]) + static_cast<double>(hi[b][1]))
+             + (static_cast<double>(hi[b][2]) + static_cast<double>(hi[b][3]));
+        pull[first + b] = sum;
+    }
+}
+
+// `bankGroups` is the bank's first group: GetGroup() hands out its groups'
+// own storage, contiguous, once a step has run (no reset pending).
+template <std::size_t First = 0>
+ACUKOTO_FORCE_INLINE void pullBlocks(const ModeBank::Group* bankGroups, const PullShape& shape, const std::uint16_t* groups,
+                                     std::size_t groupCount, double* pull) noexcept
+{
+#if defined(__aarch64__) || defined(_M_ARM64)
+    constexpr std::size_t widest = 9;
+#else
+    constexpr std::size_t widest = 6;
+#endif
+    if constexpr (First < barCoordinates)
+    {
+        constexpr std::size_t block = std::min(widest, barCoordinates - First);
+        pullBlock<block>(bankGroups, shape, groups, groupCount, First, pull);
+        pullBlocks<First + block>(bankGroups, shape, groups, groupCount, pull);
+    }
+}
 
 // Each mode radiates j w W times its velocity, with W found at its own
 // frequency and kept at every other, its quadrature part as its in-phase
@@ -3442,6 +3516,11 @@ struct AcukotoEngine::State
 
     ModeBank bank {};
     std::array<std::array<float, ModeBank::kCapacity>, strikeKeys.size()> strikeShape {};
+    // The bank's shape table as ModalBank::SetMode rounds it, float(sqrt(b0)
+    // participation), and its heard groups in order, for pullBlocks().
+    PullShape pullShape {};
+    std::array<std::uint16_t, ModeBank::kGroups> pullGroups {};
+    std::size_t pullGroupCount { 0 };
     protocodus::dsp::reverbs::LongCaptureRoom room {};
     std::array<StringVoice, maxStrings> strings {};
     std::array<StringRings, maxStrings> stringRings {};
@@ -3809,11 +3888,14 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
     bank.ClearAll();
     bank.SetActiveDimensions(static_cast<std::size_t>(modeCount), barCoordinates);
     s.strikeShape = {};
+    s.pullShape = {};
     for (int index = 0; index < modeCount; ++index)
     {
         const Mode& mode = s.modes[static_cast<std::size_t>(index)];
         const auto k = static_cast<std::size_t>(index);
         const double root = mode.b0 > 0.0 ? fastSqrt(mode.b0) : 0.0;
+        for (std::size_t c = 0; c < barCoordinates; ++c)
+            s.pullShape[c][k] = static_cast<float>(root * mode.participation[c]);
         for (std::size_t key = 0; key < strikeKeys.size(); ++key)
             s.strikeShape[key][k] = static_cast<float>(root * mode.strike[key]);
         // Its share of the volume acceleration (process()) carries the
@@ -3837,6 +3919,10 @@ void AcukotoEngine::setInstrument(const InstrumentSpec& instrument, const Acukot
 #if defined(ACUKOTO_DISABLE_AVX2)
     bank.SetUseAvx2Fma(false);
 #endif
+    s.pullGroupCount = 0;
+    for (std::size_t g = 0; g < bank.ActiveGroups(); ++g)
+        if (bank.GetGroupKind(g) != protocodus::dsp::modal::GroupKind::Unheard)
+            s.pullGroups[s.pullGroupCount++] = static_cast<std::uint16_t>(g);
     // Both stretches of a string meet at its ji, each a wave impedance.
     BarMatrix zg {};
     for (int index = 0; index < stringCount_; ++index)
@@ -6334,9 +6420,20 @@ ACUKOTO_FORCE_INLINE void AcukotoEngine::processSamples(float* left, float* righ
         }
 #endif
         double radiatedLeft = 0.0, radiatedRight = 0.0, quadratureLeft = 0.0, quadratureRight = 0.0;
+        // The bank's AVX2/FMA3 step may fuse its pull's multiply-adds; on
+        // every other path the pull is pullBlocks()'s, the same to the bit.
+        const bool blockedPull = !bank.UsingAvx2Fma();
         bank.Process4(plateForce.data(), radiatedLeft, radiatedRight,
-                      quadratureLeft, quadratureRight, s.modalPast.data(),
+                      quadratureLeft, quadratureRight, blockedPull ? nullptr : s.modalPast.data(),
                       strikeShape, strikeForce, strikeShape ? &strikeVelocity : nullptr);
+        if (blockedPull)
+        {
+            if (bank.IsSilent())
+                s.modalPast.fill(0.0);
+            else
+                pullBlocks(&bank.GetGroup(0), s.pullShape, s.pullGroups.data(),
+                           s.pullGroupCount, s.modalPast.data());
+        }
         if (strikeShape)
             hit.surfaceVelocity = strikeVelocity;
 
